@@ -802,6 +802,21 @@ async def run_evaluation(task_id: int, session_factory) -> None:
             .order_by(DatasetRow.row_index)
             .all()
         )
+        if task.row_ids:
+            # 指定行 id 可以离散、乱序；执行仍按数据集原有顺序，报告行号保持一致
+            wanted = {int(value) for value in task.row_ids}
+            available = len(dataset_rows)
+            dataset_rows = [row for row in dataset_rows if row.id in wanted]
+            _log(
+                task,
+                f"── 评测范围: 指定 {len(wanted)} 个行 id，命中 {len(dataset_rows)} 行"
+                f"（数据集共 {available} 行）──",
+            )
+            if len(dataset_rows) < len(wanted):
+                _log(
+                    task,
+                    f"  ⚠ {len(wanted) - len(dataset_rows)} 个指定 id 不存在，已忽略",
+                )
         total_rows = len(dataset_rows)
         if total_rows == 0:
             task.status = "failed"

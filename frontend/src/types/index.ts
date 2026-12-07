@@ -112,6 +112,8 @@ export interface EvalTask {
   id: number;
   name: string;
   dataset_id: number;
+  /** 指定的数据行 id；为空表示跑全量 */
+  row_ids?: number[] | null;
   scenario_id: number;
   llm_config_id: number;
   status: string;

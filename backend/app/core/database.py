@@ -143,6 +143,12 @@ def ensure_runtime_schema() -> None:
                     text("UPDATE blind_test_tasks SET force_task_system_prompt = 0 WHERE force_task_system_prompt IS NULL")
                 )
 
+    if "eval_tasks" in table_names:
+        task_columns = {column["name"] for column in inspector.get_columns("eval_tasks")}
+        if "row_ids" not in task_columns:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE eval_tasks ADD COLUMN row_ids JSON"))
+
     if "eval_row_results" in table_names:
         row_result_columns = {column["name"] for column in inspector.get_columns("eval_row_results")}
         additions = {

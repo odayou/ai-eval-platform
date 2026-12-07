@@ -149,13 +149,35 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
     )
     dataset.row_count = actual_row_count
 
+    # 指定行 id：去重保序；全部不属于本数据集时拒绝，避免创建一个空任务
+    selected_row_ids: list[int] | None = None
+    if payload.row_ids:
+        selected_row_ids = list(dict.fromkeys(int(value) for value in payload.row_ids if int(value) > 0))
+        if not selected_row_ids:
+            raise HTTPException(status_code=400, detail="指定的行 id 不合法")
+        # 用集合求交而不是 SQL IN，避免大量 id 触发 SQLite 变量数上限（约 32766）
+        existing_ids = {
+            row_id
+            for (row_id,) in db.query(DatasetRow.id)
+            .filter(DatasetRow.dataset_id == payload.dataset_id)
+            .all()
+        }
+        matched_count = len(existing_ids.intersection(selected_row_ids))
+        if matched_count == 0:
+            raise HTTPException(status_code=400, detail="指定的行 id 均不属于当前数据集")
+
     task = EvalTask(
         name=payload.name,
         dataset_id=payload.dataset_id,
+        row_ids=selected_row_ids,
         scenario_id=payload.scenario_id,
         llm_config_id=payload.llm_config_id,
         status="pending",
-        total_rows=actual_row_count,
+        total_rows=(
+            min(len(selected_row_ids), actual_row_count)
+            if selected_row_ids is not None
+            else actual_row_count
+        ),
         scenario_snapshot=build_scenario_snapshot(scenario, payload.metric_overrides),
         evaluation_mode=payload.evaluation_mode,
         endpoint_target_id=payload.endpoint_target_id,

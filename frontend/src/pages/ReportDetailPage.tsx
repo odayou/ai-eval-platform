@@ -354,7 +354,14 @@ const ReportDetailPage: React.FC = () => {
   };
 
   const detailColumns = [
-    { title: '#', dataIndex: 'row_index', key: 'row_index', width: 50 },
+    {
+      title: '行 ID',
+      key: 'row_id',
+      width: 80,
+      render: (_: unknown, r: EvalRowResult) => (
+        <Text strong>{r.dataset_row?.id ?? '-'}</Text>
+      ),
+    },
     {
       title: '状态', key: 'status', width: 70,
       render: (_: unknown, r: EvalRowResult) =>
@@ -431,7 +438,9 @@ const ReportDetailPage: React.FC = () => {
       ? Math.round((new Date(evalTask.finished_at).getTime() - new Date(evalTask.started_at).getTime()) / 1000) : null;
     const evaluatedRows = evalTask?.total_rows ?? summary.total_count;
     const currentDatasetRows = evalTask?.dataset?.row_count;
+    // 指定行评测本来就只跑子集，行数不同是预期行为，不能当成“数据集已变更”
     const datasetChangedAfterRun =
+      !evalTask?.row_ids?.length &&
       typeof currentDatasetRows === 'number' &&
       typeof evaluatedRows === 'number' &&
       currentDatasetRows !== evaluatedRows;

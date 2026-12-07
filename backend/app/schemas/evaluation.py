@@ -17,6 +17,8 @@ class MetricOverridePayload(BaseModel):
 class EvalTaskCreate(BaseModel):
     name: str
     dataset_id: int
+    # 指定要运行的行 id（可离散、任意顺序）；为空/None 表示跑全量
+    row_ids: Optional[List[int]] = None
     scenario_id: int
     # 纯确定性场景（指标不调用大模型）可以为空
     llm_config_id: Optional[int] = None
@@ -50,6 +52,7 @@ class EvalTaskBrief(BaseModel):
     id: int
     name: str
     dataset_id: int
+    row_ids: Optional[List[int]] = None
     scenario_id: int
     llm_config_id: Optional[int] = None
     status: str

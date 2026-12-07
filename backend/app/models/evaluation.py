@@ -11,6 +11,8 @@ class EvalTask(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(200), nullable=False)
     dataset_id = Column(Integer, ForeignKey("datasets.id"), nullable=False)
+    # 指定运行的行 id 列表；NULL 表示全量
+    row_ids = Column(JSON, nullable=True)
     scenario_id = Column(Integer, ForeignKey("eval_scenarios.id"), nullable=False)
     # 纯确定性场景（如只使用 exact_match / 检索命中率）不调用 Judge LLM，允许为空
     llm_config_id = Column(Integer, ForeignKey("llm_configs.id"), nullable=True)

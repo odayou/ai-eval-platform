@@ -265,6 +265,22 @@ const EvaluationPage: React.FC = () => {
    */
   const buildSubmitPayload = (values: any, judgeRequired: boolean) => {
     const payload: Record<string, any> = { ...values };
+    // “指定行 ID”是输入框文本，提交时转成 id 数组；留空表示全量
+    const rowIdsText = String(payload.row_ids_text || '').trim();
+    delete payload.row_ids_text;
+    if (rowIdsText) {
+      const rowIds = Array.from(
+        new Set(
+          rowIdsText
+            .split(/[\s,，;；]+/)
+            .map(Number)
+            .filter((value) => Number.isInteger(value) && value > 0)
+        )
+      );
+      if (rowIds.length) {
+        payload.row_ids = rowIds;
+      }
+    }
     if (!judgeRequired) {
       payload.llm_config_id = payload.llm_config_id ?? null;
     }
@@ -345,6 +361,7 @@ const EvaluationPage: React.FC = () => {
       form.setFieldsValue({
         name: `${task.name} 复跑 ${timestamp}`,
         dataset_id: task.dataset_id,
+        row_ids_text: task.row_ids?.length ? task.row_ids.join(', ') : '',
         scenario_id: task.scenario_id,
         llm_config_id: task.llm_config_id,
         evaluation_mode: task.evaluation_mode || 'offline',
@@ -797,6 +814,19 @@ const EvaluationPage: React.FC = () => {
                     value: c.id,
                   }))}
                 />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Row gutter={16}>
+            <Col span={24}>
+              <Form.Item
+                name="row_ids_text"
+                label="只跑指定数据行（可选）"
+                tooltip="填写数据集详情页里的行 ID，可用逗号、空格或换行分隔，支持任意不连续的 ID；留空则跑全量"
+                extra="行 ID 在数据集详情页第一列可见，导出文件的 id 列也是它。例如：3, 7, 12"
+              >
+                <Input.TextArea rows={2} placeholder="例如：3, 7, 12（留空 = 跑全量）" />
               </Form.Item>
             </Col>
           </Row>
