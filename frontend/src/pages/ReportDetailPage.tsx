@@ -55,11 +55,11 @@ const renderLayerHeaderTitle = (group: MetricLayer) => (
   </div>
 );
 
-const formatScore = (score: any, metricName: string, metricType?: string | null): { display: string; color: string; explain: string } => {
+const formatScore = (score: any, metricName: string, metricType?: string | null): { display: string; color: string; explain: string; rawValue?: string } => {
   if (score === null || score === undefined) return { display: 'N/A', color: '#999', explain: '指标计算出错，无法得出分数' };
   if (typeof score === 'string') {
     const pass = ['pass', 'yes', 'true', '1'].includes(score.toLowerCase());
-    return { display: score, color: pass ? '#52c41a' : '#ff4d4f', explain: pass ? '通过' : '不通过' };
+    return { display: score, color: pass ? '#52c41a' : '#ff4d4f', explain: pass ? '通过' : '不通过', rawValue: score };
   }
   const num = Number(score);
   const isBinary = ['agent_goal_accuracy', 'harmfulness', 'coherence'].includes(metricName)
@@ -69,15 +69,15 @@ const formatScore = (score: any, metricName: string, metricType?: string | null)
     const hitLabel = metricType === 'exact_match' ? '匹配' : '是';
     const missLabel = metricType === 'exact_match' ? '不匹配' : '否';
     return num >= 0.5
-      ? { display: `${num}（${hitLabel}）`, color: '#52c41a', explain: metricType === 'exact_match' ? '匹配期望值' : '满足条件' }
-      : { display: `${num}（${missLabel}）`, color: '#ff4d4f', explain: metricType === 'exact_match' ? '未匹配期望值' : '不满足条件' };
+      ? { display: `${num}（${hitLabel}）`, color: '#52c41a', explain: metricType === 'exact_match' ? '匹配期望值' : '满足条件', rawValue: `${num}` }
+      : { display: `${num}（${missLabel}）`, color: '#ff4d4f', explain: metricType === 'exact_match' ? '未匹配期望值' : '不满足条件', rawValue: `${num}` };
   }
   const pct = (num * 100).toFixed(1);
   let level = '优秀'; let color = '#52c41a';
   if (num < 0.5) { level = '较差'; color = '#ff4d4f'; }
   else if (num < 0.7) { level = '一般'; color = '#faad14'; }
   else if (num < 0.9) { level = '良好'; color = '#1677ff'; }
-  return { display: `${pct}%`, color, explain: `${level}（${num.toFixed(4)} / 1.0）` };
+  return { display: `${pct}%`, color, explain: `${level}（${num.toFixed(4)} / 1.0）`, rawValue: num.toFixed(4) };
 };
 
 const FIELD_META: Record<string, { label: string; group: string; tip: string }> = {
@@ -809,8 +809,8 @@ const ReportDetailPage: React.FC = () => {
                 dataSource={group.metrics.map((metric) => {
                   const result = scores[metric];
                   const info = getMetricInfo(metric);
-                  const { display, color, explain } = formatScore(result.score, metric, metricTypeByName[metric]);
-                  return { metric, info, result, display, color, explain };
+                  const { display, color, rawValue } = formatScore(result.score, metric, metricTypeByName[metric]);
+                  return { metric, info, result, display, color, rawValue };
                 })}
                 pagination={false}
                 size="small"
@@ -837,12 +837,11 @@ const ReportDetailPage: React.FC = () => {
                     ),
                   },
                   {
-                    title: '等级', width: 70, dataIndex: 'explain',
+                    title: '原始分', width: 80, dataIndex: 'rawValue',
                     onHeaderCell: () => layerHeaderCell(group, 'metric'),
                     render: (_: unknown, r: any) => {
-                      const level = r.explain.split('（')[0];
                       const tagColor = r.color === '#52c41a' ? 'success' : r.color === '#ff4d4f' ? 'error' : r.color === '#faad14' ? 'warning' : 'processing';
-                      return <Tag color={tagColor}>{level}</Tag>;
+                      return r.rawValue == null ? <Text type="secondary">-</Text> : <Tag color={tagColor}>{r.rawValue}</Tag>;
                     },
                   },
                   {

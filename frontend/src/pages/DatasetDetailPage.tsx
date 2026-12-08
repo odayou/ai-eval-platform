@@ -83,6 +83,7 @@ const DatasetDetailPage: React.FC = () => {
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  const [appliedFilters, setAppliedFilters] = useState<api.DatasetRowFilters>({});
   const [loading, setLoading] = useState(false);
   const [rowsLoading, setRowsLoading] = useState(false);
   const [addRowModalOpen, setAddRowModalOpen] = useState(false);
@@ -90,6 +91,7 @@ const DatasetDetailPage: React.FC = () => {
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [rowForm] = Form.useForm();
+  const [searchForm] = Form.useForm();
   const [jsonPreview, setJsonPreview] = useState<{ open: boolean; title: string; data: any }>({
     open: false, title: '', data: null,
   });
@@ -112,7 +114,8 @@ const DatasetDetailPage: React.FC = () => {
       const res: PaginatedResponse<DatasetRow> = await api.listDatasetRows(
         datasetId,
         page,
-        pageSize
+        pageSize,
+        appliedFilters
       );
       setRows(res.items || []);
       setTotal(res.total || 0);
@@ -121,7 +124,7 @@ const DatasetDetailPage: React.FC = () => {
     } finally {
       setRowsLoading(false);
     }
-  }, [datasetId, page, pageSize]);
+  }, [datasetId, page, pageSize, appliedFilters]);
 
   useEffect(() => {
     fetchDataset();
@@ -248,6 +251,30 @@ const DatasetDetailPage: React.FC = () => {
 
   const fieldSchema: FieldDefinition[] = dataset?.field_schema || [];
 
+  const handleSearch = () => {
+    const values = searchForm.getFieldsValue(true) as Record<string, any>;
+    const fieldFilters: Record<string, string> = {};
+    fieldSchema.forEach((field) => {
+      const value = values[`field_${field.name}`];
+      if (typeof value === 'string' && value.trim()) {
+        fieldFilters[field.name] = value.trim();
+      }
+    });
+    setAppliedFilters({
+      row_id: typeof values.row_id === 'number' ? values.row_id : undefined,
+      row_index: typeof values.row_index === 'number' ? values.row_index : undefined,
+      search: typeof values.search === 'string' ? values.search.trim() : undefined,
+      field_filters: Object.keys(fieldFilters).length ? fieldFilters : undefined,
+    });
+    setPage(1);
+  };
+
+  const handleResetSearch = () => {
+    searchForm.resetFields();
+    setAppliedFilters({});
+    setPage(1);
+  };
+
   const dataColumns = fieldSchema.map((field) => ({
     title: <FieldLabel field={field} showType={false} />,
     dataIndex: ['data', field.name],
@@ -369,6 +396,44 @@ const DatasetDetailPage: React.FC = () => {
           <Descriptions.Item label="描述">{dataset.description || '-'}</Descriptions.Item>
         </Descriptions>
       )}
+
+      <div style={{ background: '#fafafa', padding: 12, borderRadius: 8, marginBottom: 16 }}>
+        <Form
+          form={searchForm}
+          layout="inline"
+          style={{ flexWrap: 'wrap', rowGap: 8 }}
+        >
+          <Form.Item name="row_id" label="行 ID">
+            <InputNumber min={1} precision={0} placeholder="精确匹配" style={{ width: 120 }} />
+          </Form.Item>
+          <Form.Item name="row_index" label="行序号">
+            <InputNumber min={0} precision={0} placeholder="精确匹配" style={{ width: 120 }} />
+          </Form.Item>
+          <Form.Item name="search" label="JSON 模糊">
+            <Input allowClear placeholder="在整个 data 中搜索" style={{ width: 200 }} />
+          </Form.Item>
+          {fieldSchema.map((field) => (
+            <Form.Item
+              key={field.name}
+              name={`field_${field.name}`}
+              label={<FieldLabel field={field} showType={false} />}
+            >
+              <Input allowClear placeholder="按字段值模糊搜索" style={{ width: 180 }} />
+            </Form.Item>
+          ))}
+          <Form.Item>
+            <Space>
+              <Button type="primary" onClick={handleSearch}>搜索</Button>
+              <Button onClick={handleResetSearch}>重置</Button>
+            </Space>
+          </Form.Item>
+        </Form>
+        <div style={{ marginTop: 4 }}>
+          <Text type="secondary">
+            行 ID / 行序号为精确匹配；字段输入按字段值模糊匹配；JSON 模糊会在整个 data 中搜索。
+          </Text>
+        </div>
+      </div>
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16, gap: 8 }}>
         <Dropdown

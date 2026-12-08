@@ -74,6 +74,35 @@ def test_filter_field_keys():
     assert filtered == {"demandType": "装修需求"}
 
 
+def test_parse_key_value_from_single_line_with_spaces():
+    """模型把多个字段挤在一行时也要解出 demandType（线上真实格式）。"""
+
+    text = (
+        "userType：Ⅱ类 judgmentBasic：用户发言中出现了粗口“滚”，存在明显负面情绪及辱骂性表达 "
+        "demandType：装修需求 demandTypeBasic：用户明确表示准备装修，所购为92平左右的二手房 "
+        "Projectreason：有房装修，未核实到是否可量房"
+    )
+
+    fields = parse_key_value(text)
+
+    assert fields["userType"] == "Ⅱ类"
+    assert fields["demandType"] == "装修需求"
+    assert fields["Projectreason"] == "有房装修，未核实到是否可量房"
+    assert "judgmentBasic" in fields
+
+
+def test_parse_key_value_multiline_still_works():
+    """原有的一行一字段格式不受影响。"""
+
+    fields = parse_key_value("userType：无\ndemandType：装修需求\nProjectreason：用户有房")
+
+    assert fields == {
+        "userType": "无",
+        "demandType": "装修需求",
+        "Projectreason": "用户有房",
+    }
+
+
 def test_new_parser_template_runs_with_only_processing_logic():
     """模板式解析器：只调用通用工具就能产出字段。"""
 

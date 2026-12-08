@@ -21,8 +21,33 @@ export const updateDataset = (id: number, data: { name?: string; description?: s
   api.put(`/datasets/${id}`, data).then(r => r.data);
 export const cloneDataset = (id: number, payload?: { name?: string; include_rows?: boolean }) =>
   api.post(`/datasets/${id}/clone`, payload || {}).then(r => r.data);
-export const listDatasetRows = (id: number, page = 1, pageSize = 20) =>
-  api.get(`/datasets/${id}/rows`, { params: { page, page_size: pageSize } }).then(r => r.data);
+export interface DatasetRowFilters {
+  row_id?: number | null;
+  row_index?: number | null;
+  search?: string;
+  field_filters?: Record<string, string>;
+}
+
+export const listDatasetRows = (
+  id: number,
+  page = 1,
+  pageSize = 20,
+  filters: DatasetRowFilters = {},
+) => {
+  const fieldFilters = filters.field_filters && Object.keys(filters.field_filters).length
+    ? JSON.stringify(filters.field_filters)
+    : undefined;
+  return api.get(`/datasets/${id}/rows`, {
+    params: {
+      page,
+      page_size: pageSize,
+      row_id: filters.row_id ?? undefined,
+      row_index: filters.row_index ?? undefined,
+      search: filters.search?.trim() || undefined,
+      field_filters: fieldFilters,
+    },
+  }).then(r => r.data);
+};
 export const checkDatasetRowIds = (id: number, ids: number[]) =>
   api.post<{ valid: number[]; invalid: number[] }>(`/datasets/${id}/check-row-ids`, { ids }).then(r => r.data);
 export const createDatasetRow = (id: number, data: any) =>

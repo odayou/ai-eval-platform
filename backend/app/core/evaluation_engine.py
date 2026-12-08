@@ -501,8 +501,24 @@ class ExactMatchMetric:
         return _MetricResult(score, reason)
 
     async def ascore(self, row_data: dict[str, t.Any], _judge: OpenAIJudgeClient) -> _MetricResult:
-        actual = row_data.get(self.field)
-        expected = row_data.get(self.expected_field) if self.expected_field else self.expected_value
+        # endpoint 模式：实际值只取接口解析结果，绝不回退到数据集同名列，
+        # 否则“模型没解析出字段”会退化成拿数据集里的值自己跟自己比而假通过。
+        endpoint_trace = row_data.get("_endpoint_trace")
+        if endpoint_trace is not None:
+            extracted = endpoint_trace.get("extracted_fields") or {}
+            actual = extracted.get(self.field)
+        else:
+            actual = row_data.get(self.field)
+
+        # 期望值取数据集原始行：模型解析字段与数据集列同名时也能正确区分来源。
+        dataset_data = row_data.get("_dataset_data")
+        if self.expected_field:
+            if isinstance(dataset_data, dict) and self.expected_field in dataset_data:
+                expected = dataset_data.get(self.expected_field)
+            else:
+                expected = row_data.get(self.expected_field)
+        else:
+            expected = self.expected_value
         return self.score(actual, expected)
 
 
@@ -655,8 +671,17 @@ def diagnose_metric_prompt(
         field = str(config.get("field") or "response").strip()
         expected_field = str(config.get("expected_field") or "").strip()
         expected_value = config.get("expected_value")
+        dataset_data = row_data.get("_dataset_data")
+        endpoint_trace = row_data.get("_endpoint_trace")
+
         if expected_field:
-            if not row_data.get(expected_field):
+            # 期望值始终看数据集原始行，不能被接口解析的同名字段盖掉
+            expected_sample = (
+                dataset_data.get(expected_field)
+                if isinstance(dataset_data, dict)
+                else row_data.get(expected_field)
+            )
+            if not expected_sample:
                 warnings.append(
                     f"确定性匹配指标 [{metric_def.display_name}] 的期望值字段 {expected_field} 在当前样本为空，该条无法评分。"
                 )
@@ -665,7 +690,14 @@ def diagnose_metric_prompt(
                 warnings.append(
                     f"确定性匹配指标 [{metric_def.display_name}] 未配置期望值字段或固定期望值，且当前样本没有 reference，该条无法评分。"
                 )
-        if not row_data.get(field):
+
+        # endpoint 模式：待比对字段只看接口解析结果，缺失时不能退回数据集同名列
+        actual_sample = (
+            (endpoint_trace.get("extracted_fields") or {}).get(field)
+            if endpoint_trace is not None
+            else row_data.get(field)
+        )
+        if not actual_sample:
             warnings.append(
                 f"确定性匹配指标 [{metric_def.display_name}] 的待比对字段 {field} 在当前样本为空，"
                 "请检查响应字段映射或自定义解析器是否正确抽取该字段。"
@@ -740,15 +772,28 @@ async def run_evaluation(task_id: int, session_factory) -> None:
         if not field:
             return
         expected_field = getattr(metric_instance, "expected_field", None)
-        actual = row_data.get(field)
-        expected = row_data.get(expected_field) if expected_field else None
+        endpoint_trace = row_data.get("_endpoint_trace")
+        if endpoint_trace is not None:
+            actual = (endpoint_trace.get("extracted_fields") or {}).get(field)
+            actual_source = "接口解析"
+        else:
+            actual = row_data.get(field)
+            actual_source = "样本数据"
+        dataset_data = row_data.get("_dataset_data")
+        if expected_field and isinstance(dataset_data, dict) and expected_field in dataset_data:
+            expected = dataset_data.get(expected_field)
+            expected_source = "数据集原始"
+        else:
+            expected = row_data.get(expected_field) if expected_field else None
+            expected_source = "固定值/样本数据"
         _log(
             task_obj,
-            f"    [确定性匹配] 待比对字段 {field} = {_preview(actual)}",
+            f"    [确定性匹配] 待比对字段 {field} = {_preview(actual)} ({actual_source})",
         )
         _log(
             task_obj,
-            f"    [确定性匹配] 期望值字段 {expected_field or '(未配置)'} = {_preview(expected)}",
+            f"    [确定性匹配] 期望值字段 {expected_field or '(未配置)'} = "
+            f"{_preview(expected)} ({expected_source})",
         )
         settings = {
             attr: getattr(metric_instance, attr)
@@ -1157,10 +1202,27 @@ def _persist_row_result(
 
 
 def _missing_fields_for_metrics(row_data: dict, metrics: list) -> list[str]:
-    required_fields: set[str] = set()
+    missing_fields: set[str] = set()
+    fields_to_check: set[str] = set()
+    dataset_data = row_data.get("_dataset_data")
+    endpoint_trace = row_data.get("_endpoint_trace")
     for _metric_name, metric_instance, _scenario_metric in metrics:
-        required_fields.update(getattr(metric_instance, "required_fields", []) or [])
-    return _missing_required_fields(row_data, sorted(required_fields))
+        expected_field = getattr(metric_instance, "expected_field", None)
+        field = getattr(metric_instance, "field", None)
+        for name in getattr(metric_instance, "required_fields", []) or []:
+            # 两个判断独立：字段名与期望值字段同名时都要检查
+            if name == field and endpoint_trace is not None:
+                # endpoint 模式待比对字段只看接口解析结果，不能回退顶层同名数据集列
+                if not (endpoint_trace.get("extracted_fields") or {}).get(name):
+                    missing_fields.add(name)
+            if name == expected_field:
+                # 期望值字段看数据集原始行
+                if not isinstance(dataset_data, dict) or not dataset_data.get(name):
+                    missing_fields.add(name)
+            if name != field and name != expected_field:
+                fields_to_check.add(name)
+    missing_fields.update(_missing_required_fields(row_data, sorted(fields_to_check)))
+    return sorted(missing_fields)
 
 
 def _ensure_dataset_schema_fields(dataset, extracted_fields: dict[str, t.Any]) -> None:

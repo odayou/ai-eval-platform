@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import String, cast, exists, func, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -89,6 +90,47 @@ def _normalize_record(record: Dict[str, Any], field_schema: list) -> Dict[str, A
 
 def _canonicalize_record(record: Dict[str, Any]) -> str:
     return json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _like_pattern(value: str) -> str:
+    """转义 LIKE 通配符，避免用户输入 % / _ 时匹配范围意外放大。"""
+
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _match_text(expr, keyword: str):
+    """在已解码的 JSON 文本值上做模糊匹配。"""
+
+    return expr.like(_like_pattern(keyword), escape="\\")
+
+
+def _json_text_match(keyword: str):
+    """在 data JSON 的叶子值中模糊搜索，不误命中 JSON 字段名。
+
+    SQLite 的 json_tree 会解码 \\uXXXX，且只取叶子值，
+    因此数字不会误命中转义序列里的十六进制字符。
+    """
+
+    values = func.json_tree(DatasetRow.data).table_valued("value", "type").alias("json_values")
+    expr = cast(values.c.value, String)
+    return exists(
+        select(1)
+        .select_from(values)
+        .where(
+            values.c.type.in_(["text", "integer", "real"]),
+            _match_text(expr, keyword),
+        )
+    )
+
+
+def _field_text_match(field_name: str, value: str):
+    """按单个字段值模糊搜索，避免匹配到 JSON 里的字段名。"""
+
+    escaped_name = field_name.replace("\\", "\\\\").replace('"', '\\"')
+    json_path = f'$."{escaped_name}"'
+    expr = cast(func.json_extract(DatasetRow.data, json_path), String)
+    return _match_text(expr, value)
 
 
 def _load_import_records(filename: str, content: bytes) -> list[dict[str, Any]]:
@@ -308,18 +350,55 @@ def list_dataset_rows(
     dataset_id: int,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    row_id: int | None = Query(None, description="精确匹配行 ID"),
+    row_index: int | None = Query(None, description="精确匹配行序号"),
+    search: str | None = Query(None, description="在 data JSON 中模糊搜索"),
+    field_filters: str | None = Query(
+        None, description='按字段值过滤，JSON 对象格式，如 {"demandType":"装修需求"}'
+    ),
     db: Session = Depends(get_db),
 ):
     dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
 
-    total = db.query(DatasetRow).filter(DatasetRow.dataset_id == dataset_id).count()
+    query = db.query(DatasetRow).filter(DatasetRow.dataset_id == dataset_id)
+
+    # 行 ID / 行序号是结构化列，走精确匹配
+    if row_id is not None:
+        query = query.filter(DatasetRow.id == row_id)
+    if row_index is not None:
+        query = query.filter(DatasetRow.row_index == row_index)
+
+    # data 是 JSON 列，保留一个整体模糊搜索入口
+    keyword = (search or "").strip()
+    if keyword:
+        query = query.filter(_json_text_match(keyword))
+
+    # 数据集字段单独过滤，只按字段值匹配，不误命中字段名
+    if field_filters:
+        try:
+            parsed_filters = json.loads(field_filters)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="字段筛选格式错误，需为 JSON 对象")
+        if not isinstance(parsed_filters, dict):
+            raise HTTPException(status_code=400, detail="字段筛选格式错误，需为 JSON 对象")
+
+        allowed_fields = {field.get("name") for field in dataset.field_schema or []}
+        for field_name, field_value in parsed_filters.items():
+            if field_name not in allowed_fields:
+                continue
+            if field_value is None:
+                continue
+            value = str(field_value).strip()
+            if not value:
+                continue
+            query = query.filter(_field_text_match(field_name, value))
+
+    total = query.count()
     offset = (page - 1) * page_size
     items = (
-        db.query(DatasetRow)
-        .filter(DatasetRow.dataset_id == dataset_id)
-        .order_by(DatasetRow.row_index)
+        query.order_by(DatasetRow.row_index)
         .offset(offset)
         .limit(page_size)
         .all()

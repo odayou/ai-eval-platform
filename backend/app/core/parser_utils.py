@@ -114,12 +114,39 @@ def pick_content(raw_text: str, parsed_response: Any, extracted: dict | None = N
     return strip_code_fences(text)
 
 
+# 单行多字段格式：字段之间用空格分隔，键为英文标识符（避免把值里的中文“XX：”
+# 误当成新字段）。例如：userType：Ⅱ类 demandType：装修需求 Projectreason：...
+INLINE_KEY_RE = re.compile(r"\s+([A-Za-z_][A-Za-z0-9_]*)[：:]\s*")
+
+
+def _split_inline_fields(line: str) -> list[str]:
+    """把一行里挤在一起的多个 ``key：value`` 拆成独立片段。"""
+
+    matches = list(INLINE_KEY_RE.finditer(line))
+    if not matches:
+        return [line]
+
+    parts: list[str] = []
+    head = line[: matches[0].start()].strip()
+    if head:
+        parts.append(head)
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(line)
+        parts.append(f"{match.group(1)}：{line[match.end() : end].strip()}")
+    return parts
+
+
 def parse_key_value(
     text: str,
     separators: Iterable[str] = KEY_VALUE_SEPARATORS,
     allowed_keys: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """把多行 ``key：value`` 文本解析为字段字典，自动丢弃畸形键。"""
+    """把 ``key：value`` 文本解析为字段字典，自动丢弃畸形键。
+
+    同时支持两种常见输出：
+    - 一行一个字段（原始行为）
+    - 多个字段挤在一行、用空格分隔（部分模型会这样输出）
+    """
 
     allowed = set(allowed_keys) if allowed_keys else None
     fields: dict[str, Any] = {}
@@ -127,19 +154,20 @@ def parse_key_value(
         line = line.strip()
         if not line:
             continue
-        for separator in separators:
-            if separator in line:
-                key, _, value = line.partition(separator)
-                break
-        else:
-            continue
-        key = key.strip()
-        value = value.strip().strip("，。；,.;")
-        if not key or not value or not FIELD_KEY_RE.match(key):
-            continue
-        if allowed is not None and key not in allowed:
-            continue
-        fields[key] = value
+        for part in _split_inline_fields(line):
+            for separator in separators:
+                if separator in part:
+                    key, _, value = part.partition(separator)
+                    break
+            else:
+                continue
+            key = key.strip()
+            value = value.strip().strip("，。；,.;")
+            if not key or not value or not FIELD_KEY_RE.match(key):
+                continue
+            if allowed is not None and key not in allowed:
+                continue
+            fields[key] = value
     return fields
 
 

@@ -67,6 +67,68 @@ def test_list_rows(client):
     assert len(body2["items"]) == 1
 
 
+def test_list_rows_with_separate_filters(client):
+    ds_id = _create_dataset(client).json()["id"]
+    target = client.post(
+        f"/api/datasets/{ds_id}/rows",
+        json={"data": {"user_input": "设计需求", "response": "A"}},
+    ).json()
+    client.post(
+        f"/api/datasets/{ds_id}/rows",
+        json={"data": {"user_input": "装修需求", "response": "B"}},
+    )
+
+    by_id = client.get(f"/api/datasets/{ds_id}/rows", params={"row_id": target["id"]})
+    assert by_id.status_code == 200
+    assert by_id.json()["total"] == 1
+    assert by_id.json()["items"][0]["id"] == target["id"]
+
+    by_index = client.get(
+        f"/api/datasets/{ds_id}/rows", params={"row_index": target["row_index"]}
+    )
+    assert by_index.json()["total"] == 1
+    assert by_index.json()["items"][0]["id"] == target["id"]
+
+    by_json = client.get(
+        f"/api/datasets/{ds_id}/rows", params={"search": "设计需求"}
+    )
+    assert by_json.json()["total"] == 1
+    assert by_json.json()["items"][0]["data"]["user_input"] == "设计需求"
+
+    # 数字不再自动解释成行 ID，只作为 data JSON 的模糊关键词
+    numeric_search = client.get(
+        f"/api/datasets/{ds_id}/rows", params={"search": str(target["id"])}
+    )
+    assert numeric_search.json()["total"] == 0
+
+    by_field = client.get(
+        f"/api/datasets/{ds_id}/rows",
+        params={"field_filters": json.dumps({"user_input": "装修"})},
+    )
+    assert by_field.json()["total"] == 1
+    assert by_field.json()["items"][0]["data"]["user_input"] == "装修需求"
+
+    by_field_name = client.get(
+        f"/api/datasets/{ds_id}/rows",
+        params={"field_filters": json.dumps({"user_input": "user_input"})},
+    )
+    assert by_field_name.json()["total"] == 0
+
+    combined = client.get(
+        f"/api/datasets/{ds_id}/rows",
+        params={
+            "row_id": target["id"],
+            "field_filters": json.dumps({"user_input": "设计"}),
+        },
+    )
+    assert combined.json()["total"] == 1
+
+    invalid = client.get(
+        f"/api/datasets/{ds_id}/rows", params={"field_filters": "not-json"}
+    )
+    assert invalid.status_code == 400
+
+
 def test_delete_row(client):
     ds_id = _create_dataset(client).json()["id"]
     row_id = client.post(
