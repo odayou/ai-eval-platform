@@ -107,15 +107,17 @@ def list_evaluations(db: Session = Depends(get_db)):
     return db.query(EvalTask).order_by(EvalTask.created_at.desc()).all()
 
 
-@router.post("", response_model=EvalTaskResponse, status_code=201)
-async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_db)):
+def _prepare_task_payload(payload: EvalTaskCreate, db: Session):
+    """校验任务配置并返回规范化参数；创建与编辑共用同一套校验规则。"""
+
     target_config, response_mapping = _snapshot_endpoint_config(payload, db)
     if payload.evaluation_mode == "endpoint":
         payload.target_config = target_config
         payload.response_mapping = response_mapping
     _validate_endpoint_payload(payload)
-    # Validate foreign keys
-    if not db.query(Dataset).filter(Dataset.id == payload.dataset_id).first():
+
+    dataset = db.query(Dataset).filter(Dataset.id == payload.dataset_id).first()
+    if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
     scenario = (
         db.query(EvalScenario)
@@ -130,7 +132,6 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
     if not scenario.metrics:
         raise HTTPException(status_code=400, detail="Scenario has no metrics")
 
-    # 只有包含 LLM 类指标的场景才必须配置 Judge LLM
     needs_llm = scenario_needs_llm(scenario)
     if payload.llm_config_id is None:
         if needs_llm:
@@ -141,7 +142,6 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
     elif not db.query(LLMConfig).filter(LLMConfig.id == payload.llm_config_id).first():
         raise HTTPException(status_code=404, detail="LLM config not found")
 
-    dataset = db.query(Dataset).filter(Dataset.id == payload.dataset_id).first()
     actual_row_count = (
         db.query(DatasetRow)
         .filter(DatasetRow.dataset_id == payload.dataset_id)
@@ -162,9 +162,34 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
             .filter(DatasetRow.dataset_id == payload.dataset_id)
             .all()
         }
-        matched_count = len(existing_ids.intersection(selected_row_ids))
-        if matched_count == 0:
+        if len(existing_ids.intersection(selected_row_ids)) == 0:
             raise HTTPException(status_code=400, detail="指定的行 id 均不属于当前数据集")
+
+    return scenario, target_config, response_mapping, actual_row_count, selected_row_ids
+
+
+def _task_total_rows(selected_row_ids: list[int] | None, actual_row_count: int) -> int:
+    return (
+        min(len(selected_row_ids), actual_row_count)
+        if selected_row_ids is not None
+        else actual_row_count
+    )
+
+
+def _get_pending_task(task_id: int, db: Session) -> EvalTask:
+    task = db.query(EvalTask).filter(EvalTask.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Evaluation task not found")
+    if task.status != "pending":
+        raise HTTPException(status_code=400, detail="只有未开始的任务可以编辑或启动")
+    return task
+
+
+@router.post("", response_model=EvalTaskResponse, status_code=201)
+async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_db)):
+    scenario, target_config, response_mapping, actual_row_count, selected_row_ids = (
+        _prepare_task_payload(payload, db)
+    )
 
     task = EvalTask(
         name=payload.name,
@@ -173,11 +198,7 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
         scenario_id=payload.scenario_id,
         llm_config_id=payload.llm_config_id,
         status="pending",
-        total_rows=(
-            min(len(selected_row_ids), actual_row_count)
-            if selected_row_ids is not None
-            else actual_row_count
-        ),
+        total_rows=_task_total_rows(selected_row_ids, actual_row_count),
         scenario_snapshot=build_scenario_snapshot(scenario, payload.metric_overrides),
         evaluation_mode=payload.evaluation_mode,
         endpoint_target_id=payload.endpoint_target_id,
@@ -189,9 +210,48 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
     db.commit()
     db.refresh(task)
 
-    if settings.RUN_EVAL_ON_CREATE:
+    should_run = settings.RUN_EVAL_ON_CREATE if payload.auto_run is None else payload.auto_run
+    if should_run:
         _launch_evaluation(task.id)
 
+    return task
+
+
+@router.put("/{task_id}", response_model=EvalTaskResponse)
+async def update_evaluation(
+    task_id: int, payload: EvalTaskCreate, db: Session = Depends(get_db)
+):
+    """编辑未开始的任务：换配置后重新校验并重建场景快照。"""
+
+    task = _get_pending_task(task_id, db)
+    scenario, target_config, response_mapping, actual_row_count, selected_row_ids = (
+        _prepare_task_payload(payload, db)
+    )
+
+    task.name = payload.name
+    task.dataset_id = payload.dataset_id
+    task.row_ids = selected_row_ids
+    task.scenario_id = payload.scenario_id
+    task.llm_config_id = payload.llm_config_id
+    task.total_rows = _task_total_rows(selected_row_ids, actual_row_count)
+    task.scenario_snapshot = build_scenario_snapshot(scenario, payload.metric_overrides)
+    task.evaluation_mode = payload.evaluation_mode
+    task.endpoint_target_id = payload.endpoint_target_id
+    task.target_config = target_config
+    task.response_mapping = response_mapping
+    task.result_save_mode = payload.result_save_mode
+
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+@router.post("/{task_id}/start", response_model=EvalTaskResponse)
+def start_evaluation(task_id: int, db: Session = Depends(get_db)):
+    """手动启动一个未开始（草稿）任务。"""
+
+    task = _get_pending_task(task_id, db)
+    _launch_evaluation(task.id)
     return task
 
 

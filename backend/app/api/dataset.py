@@ -13,6 +13,7 @@ from app.schemas.dataset import (
     DatasetCloneRequest,
     DatasetCreate,
     DatasetRowCloneRequest,
+    DatasetRowIdsCheckRequest,
     DatasetUpdate,
     DatasetResponse,
     DatasetRowCreate,
@@ -265,6 +266,42 @@ def delete_dataset(dataset_id: int, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 # Dataset Rows
 # ---------------------------------------------------------------------------
+
+@router.post("/{dataset_id}/check-row-ids")
+def check_dataset_row_ids(
+    dataset_id: int,
+    payload: DatasetRowIdsCheckRequest,
+    db: Session = Depends(get_db),
+):
+    """校验用户输入的少量行 id 是否存在于数据集中（不拉取数据集全部 id）。
+
+    按 400 个一批查询，避免 id 数量触发 SQLite 变量上限。
+    """
+
+    if not db.query(Dataset).filter(Dataset.id == dataset_id).first():
+        raise HTTPException(status_code=404, detail="Dataset not found")
+
+    ids = list(dict.fromkeys(payload.ids))
+    valid: set[int] = set()
+    for offset in range(0, len(ids), 400):
+        chunk = ids[offset : offset + 400]
+        valid.update(
+            row_id
+            for (row_id,) in (
+                db.query(DatasetRow.id)
+                .filter(
+                    DatasetRow.dataset_id == dataset_id,
+                    DatasetRow.id.in_(chunk),
+                )
+                .all()
+            )
+        )
+
+    return {
+        "valid": [value for value in ids if value in valid],
+        "invalid": [value for value in ids if value not in valid],
+    }
+
 
 @router.get("/{dataset_id}/rows", response_model=DatasetRowsResponse)
 def list_dataset_rows(

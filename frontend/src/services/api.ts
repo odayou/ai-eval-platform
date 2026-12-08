@@ -23,6 +23,8 @@ export const cloneDataset = (id: number, payload?: { name?: string; include_rows
   api.post(`/datasets/${id}/clone`, payload || {}).then(r => r.data);
 export const listDatasetRows = (id: number, page = 1, pageSize = 20) =>
   api.get(`/datasets/${id}/rows`, { params: { page, page_size: pageSize } }).then(r => r.data);
+export const checkDatasetRowIds = (id: number, ids: number[]) =>
+  api.post<{ valid: number[]; invalid: number[] }>(`/datasets/${id}/check-row-ids`, { ids }).then(r => r.data);
 export const createDatasetRow = (id: number, data: any) =>
   api.post(`/datasets/${id}/rows`, data).then(r => r.data);
 export const deleteDatasetRow = (id: number, rowId: number) =>
@@ -115,6 +117,8 @@ export const getPresetScenarios = () => api.get('/scenarios/presets').then(r => 
 
 export const listEvaluations = () => api.get('/evaluations').then(r => r.data);
 export const createEvaluation = (data: any) => api.post('/evaluations', data).then(r => r.data);
+export const updateEvaluation = (id: number, data: any) => api.put(`/evaluations/${id}`, data).then(r => r.data);
+export const startEvaluation = (id: number) => api.post(`/evaluations/${id}/start`).then(r => r.data);
 export const debugEvaluation = (data: any) => api.post('/evaluations/debug', data).then(r => r.data);
 export const getEvaluation = (id: number) => api.get(`/evaluations/${id}`).then(r => r.data);
 export const getEvaluationLogs = (id: number) => api.get(`/evaluations/${id}/logs`).then(r => r.data);

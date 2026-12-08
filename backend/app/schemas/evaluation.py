@@ -28,6 +28,8 @@ class EvalTaskCreate(BaseModel):
     response_mapping: Optional[Dict[str, Any]] = None
     result_save_mode: Literal["task_only", "write_back"] = "task_only"
     metric_overrides: Optional[List[MetricOverridePayload]] = None
+    # 单次覆盖全局 RUN_EVAL_ON_CREATE：false = 只保存草稿不执行
+    auto_run: Optional[bool] = None
 
 
 class EvalDebugRequest(EvalTaskCreate):

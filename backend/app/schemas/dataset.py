@@ -38,6 +38,12 @@ class DatasetRowCloneRequest(BaseModel):
     count: int = 1
 
 
+class DatasetRowIdsCheckRequest(BaseModel):
+    """校验用户指定的行 id 是否存在于数据集中。"""
+
+    ids: List[int] = []
+
+
 class DatasetResponse(BaseModel):
     id: int
     name: str

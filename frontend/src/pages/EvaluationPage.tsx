@@ -30,6 +30,8 @@ import {
   CodeOutlined,
   CloseOutlined,
   CopyOutlined,
+  EditOutlined,
+  SaveOutlined,
   SettingOutlined,
   QuestionCircleOutlined,
 } from '@ant-design/icons';
@@ -56,11 +58,25 @@ const statusColorMap: Record<string, string> = {
 };
 
 const statusLabelMap: Record<string, string> = {
-  pending: '等待中',
+  pending: '未开始',
   running: '运行中',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
+};
+
+/** 解析“只跑指定数据行”输入：逗号/空格/换行/中文标点分隔，去重并过滤非正整数 */
+const parseRowIds = (text?: string): number[] => {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,，;；、]+/)
+        .map(Number)
+        .filter((value) => Number.isInteger(value) && value > 0)
+    )
+  );
 };
 
 const metricRequiredFields: Record<string, string[]> = {
@@ -153,7 +169,16 @@ const EvaluationPage: React.FC = () => {
   const consoleBoxRef = useRef<HTMLDivElement>(null);
   const userScrolledUp = useRef(false);
   const [cloneSourceTask, setCloneSourceTask] = useState<EvalTask | null>(null);
+  // 编辑未开始的任务时记录任务 id；为 null 时表单走新建流程
+  const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
+  const [rowIdCheck, setRowIdCheck] = useState<{
+    total: number;
+    matched: number;
+    unmatched: number[];
+  } | null>(null);
+  const [rowIdsLoading, setRowIdsLoading] = useState(false);
   const selectedDatasetId = Form.useWatch('dataset_id', form);
+  const rowIdsText = Form.useWatch('row_ids_text', form);
   const selectedScenarioId = Form.useWatch('scenario_id', form);
   const selectedEvaluationMode = Form.useWatch('evaluation_mode', form) || 'offline';
   const selectedResponseMapping = Form.useWatch('response_mapping', form);
@@ -231,6 +256,40 @@ const EvaluationPage: React.FC = () => {
     }
   };
 
+  // 只把用户填写的少量 id 交给后端校验，不拉取数据集全部行 id
+  useEffect(() => {
+    const ids = parseRowIds(rowIdsText);
+    if (!selectedDatasetId || !ids.length) {
+      setRowIdCheck(null);
+      return;
+    }
+    let cancelled = false;
+    setRowIdsLoading(true);
+    const timer = setTimeout(() => {
+      api
+        .checkDatasetRowIds(selectedDatasetId, ids)
+        .then((result) => {
+          if (!cancelled) {
+            setRowIdCheck({
+              total: ids.length,
+              matched: result.valid?.length || 0,
+              unmatched: result.invalid || [],
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setRowIdCheck(null);
+        })
+        .finally(() => {
+          if (!cancelled) setRowIdsLoading(false);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [selectedDatasetId, rowIdsText]);
+
   useEffect(() => {
     if (consoleTaskId === null) return;
 
@@ -263,23 +322,13 @@ const EvaluationPage: React.FC = () => {
    * 统一整理提交参数：确定性场景显式不带 Judge LLM；
    * TLS 开关未勾选/undefined 一律按“校验”处理，与后端默认保持一致。
    */
-  const buildSubmitPayload = (values: any, judgeRequired: boolean) => {
+  const buildSubmitPayload = (values: any, judgeRequired: boolean, draft = false) => {
     const payload: Record<string, any> = { ...values };
     // “指定行 ID”是输入框文本，提交时转成 id 数组；留空表示全量
-    const rowIdsText = String(payload.row_ids_text || '').trim();
+    const rowIds = parseRowIds(payload.row_ids_text);
     delete payload.row_ids_text;
-    if (rowIdsText) {
-      const rowIds = Array.from(
-        new Set(
-          rowIdsText
-            .split(/[\s,，;；]+/)
-            .map(Number)
-            .filter((value) => Number.isInteger(value) && value > 0)
-        )
-      );
-      if (rowIds.length) {
-        payload.row_ids = rowIds;
-      }
+    if (rowIds.length) {
+      payload.row_ids = rowIds;
     }
     if (!judgeRequired) {
       payload.llm_config_id = payload.llm_config_id ?? null;
@@ -290,10 +339,15 @@ const EvaluationPage: React.FC = () => {
         verify_ssl: payload.target_config?.verify_ssl !== false,
       };
     }
+    if (draft) {
+      payload.auto_run = false;
+    } else {
+      delete payload.auto_run;
+    }
     return payload;
   };
 
-  const handleCreate = async () => {
+  const handleCreate = async (draft = false) => {
     try {
       const values = await form.validateFields();
       const compatibility = getSelectionCompatibility(values.dataset_id, values.scenario_id);
@@ -301,18 +355,53 @@ const EvaluationPage: React.FC = () => {
         message.error(compatibility.message);
         return;
       }
+      if (rowIdsLoading) {
+        message.warning('正在校验行 ID，请稍候再试');
+        return;
+      }
+      if (rowIdCheck && rowIdCheck.matched === 0) {
+        message.error('指定的行 ID 均不在当前数据集中，请检查后重试');
+        return;
+      }
       setSubmitting(true);
-      const created = await api.createEvaluation(buildSubmitPayload(values, judgeLLMRequired));
-      message.success('评测任务已创建');
+      const payload = buildSubmitPayload(values, judgeLLMRequired, draft);
+      if (editingTaskId) {
+        const updated = await api.updateEvaluation(editingTaskId, payload);
+        message.success('任务已保存，可稍后执行');
+        setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+        setEditingTaskId(null);
+        form.resetFields();
+        fetchTasks();
+        return;
+      }
+      const created = await api.createEvaluation(payload);
+      message.success(draft ? '已保存为草稿（未开始）' : '评测任务已创建');
       form.resetFields();
       setCloneSourceTask(null);
       setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
       fetchTasks();
-      openConsole(created.id);
-    } catch {
-      message.error('创建评测失败');
+      if (!draft) {
+        openConsole(created.id);
+      }
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      message.error(
+        typeof detail === 'string' ? detail : draft ? '保存草稿失败' : '创建评测失败'
+      );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleStart = async (id: number) => {
+    try {
+      await api.startEvaluation(id);
+      message.success('评测已启动');
+      fetchTasks();
+      openConsole(id);
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      message.error(typeof detail === 'string' ? detail : '启动失败');
     }
   };
 
@@ -351,6 +440,24 @@ const EvaluationPage: React.FC = () => {
     }
   };
 
+  const fillFormFromTask = (task: EvalTask, name: string) => {
+    form.setFieldsValue({
+      name,
+      dataset_id: task.dataset_id,
+      row_ids_text: task.row_ids?.length ? task.row_ids.join(', ') : '',
+      scenario_id: task.scenario_id,
+      llm_config_id: task.llm_config_id,
+      evaluation_mode: task.evaluation_mode || 'offline',
+      endpoint_target_id: task.endpoint_target_id,
+      target_config: task.target_config,
+      response_mapping: task.response_mapping,
+      result_save_mode: task.result_save_mode || 'task_only',
+    });
+    setTimeout(() => {
+      formCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 0);
+  };
+
   const handleClone = (task: EvalTask) => {
     const timestamp = new Date().toLocaleString('zh-CN', {
       month: '2-digit',
@@ -358,23 +465,17 @@ const EvaluationPage: React.FC = () => {
       hour: '2-digit',
       minute: '2-digit',
     });
-      form.setFieldsValue({
-        name: `${task.name} 复跑 ${timestamp}`,
-        dataset_id: task.dataset_id,
-        row_ids_text: task.row_ids?.length ? task.row_ids.join(', ') : '',
-        scenario_id: task.scenario_id,
-        llm_config_id: task.llm_config_id,
-        evaluation_mode: task.evaluation_mode || 'offline',
-        endpoint_target_id: task.endpoint_target_id,
-        target_config: task.target_config,
-        response_mapping: task.response_mapping,
-        result_save_mode: task.result_save_mode || 'task_only',
-      });
+    fillFormFromTask(task, `${task.name} 复跑 ${timestamp}`);
     setCloneSourceTask(task);
-    message.success('已复制任务配置，可修改后重新执行');
-    setTimeout(() => {
-      formCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 0);
+    setEditingTaskId(null);
+    message.success('已复制任务配置，可修改后执行，或保存为草稿稍后再执行');
+  };
+
+  const handleEditTask = (task: EvalTask) => {
+    fillFormFromTask(task, task.name);
+    setCloneSourceTask(null);
+    setEditingTaskId(task.id);
+    message.success('正在编辑未开始的任务，修改后点「保存修改」');
   };
 
   const getTaskPercent = (task: EvalTask) => {
@@ -399,7 +500,7 @@ const EvaluationPage: React.FC = () => {
 
   const progressTask =
     (consoleTaskId ? tasks.find((t) => t.id === consoleTaskId) : undefined) ||
-    tasks.find((t) => t.status === 'running' || t.status === 'pending');
+    tasks.find((t) => t.status === 'running');
 
   const getSelectionCompatibility = (datasetId?: number, scenarioId?: number) => {
     const dataset = datasets.find((d) => d.id === datasetId);
@@ -628,6 +729,26 @@ const EvaluationPage: React.FC = () => {
           >
             克隆
           </Button>
+          {record.status === 'pending' && (
+            <>
+              <Button
+                size="small"
+                type="link"
+                icon={<EditOutlined />}
+                onClick={() => handleEditTask(record)}
+              >
+                编辑
+              </Button>
+              <Button
+                size="small"
+                type="link"
+                icon={<PlayCircleOutlined />}
+                onClick={() => handleStart(record.id)}
+              >
+                执行
+              </Button>
+            </>
+          )}
           <Button
             size="small"
             type="link"
@@ -687,7 +808,13 @@ const EvaluationPage: React.FC = () => {
         className="eval-create-card"
         title={
           <Space direction="vertical" size={2}>
-            <Text strong>{cloneSourceTask ? `克隆评测任务 #${cloneSourceTask.id}` : '新建评测'}</Text>
+            <Text strong>
+              {editingTaskId
+                ? `编辑未开始的任务 #${editingTaskId}`
+                : cloneSourceTask
+                  ? `克隆评测任务 #${cloneSourceTask.id}`
+                  : '新建评测'}
+            </Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
               {selectedScenario && !judgeLLMRequired
                 ? '当前场景为确定性指标场景：Judge LLM 可留空，接口评测可在下方配置请求与字段映射。'
@@ -696,15 +823,16 @@ const EvaluationPage: React.FC = () => {
           </Space>
         }
         style={{ marginBottom: 24 }}
-        extra={cloneSourceTask && (
+        extra={(cloneSourceTask || editingTaskId) && (
           <Button
             size="small"
             onClick={() => {
               form.resetFields();
               setCloneSourceTask(null);
+              setEditingTaskId(null);
             }}
           >
-            取消克隆
+            {editingTaskId ? '取消编辑' : '取消克隆'}
           </Button>
         )}
       >
@@ -714,7 +842,16 @@ const EvaluationPage: React.FC = () => {
             type="info"
             showIcon
             message="已从历史任务复制配置"
-            description={`来源任务：${cloneSourceTask.name}。你可以修改任务名称、数据集、场景或 LLM 配置，点击“开始评测”后会生成一条新的历史记录。`}
+            description={`来源任务：${cloneSourceTask.name}。可修改后点击“开始评测”生成新任务，或点“保存为草稿”先不执行。`}
+          />
+        )}
+        {editingTaskId && (
+          <Alert
+            style={{ marginBottom: 12 }}
+            type="info"
+            showIcon
+            message="正在编辑一个未开始的任务"
+            description="点“保存修改”后配置立即生效；确认无误后到任务列表点“执行”。已开始或已结束的任务不可编辑。"
           />
         )}
         <Form
@@ -824,7 +961,7 @@ const EvaluationPage: React.FC = () => {
                 name="row_ids_text"
                 label="只跑指定数据行（可选）"
                 tooltip="填写数据集详情页里的行 ID，可用逗号、空格或换行分隔，支持任意不连续的 ID；留空则跑全量"
-                extra="行 ID 在数据集详情页第一列可见，导出文件的 id 列也是它。例如：3, 7, 12"
+                extra="行 ID 在数据集详情页第一列可见，导出文件的 id 列也是它。例如：3, 7, 12。输入后会自动校验这些 ID 是否存在于所选数据集。"
               >
                 <Input.TextArea rows={2} placeholder="例如：3, 7, 12（留空 = 跑全量）" />
               </Form.Item>
@@ -1008,14 +1145,24 @@ const EvaluationPage: React.FC = () => {
               >
                 评测流程验证
               </Button>
+              {!editingTaskId && (
+                <Button
+                  icon={<SaveOutlined />}
+                  loading={submitting}
+                  disabled={!selectionCompatibility.ok}
+                  onClick={() => handleCreate(true)}
+                >
+                  保存为草稿
+                </Button>
+              )}
               <Button
                 type="primary"
-                icon={<PlayCircleOutlined />}
+                icon={editingTaskId ? <SaveOutlined /> : <PlayCircleOutlined />}
                 loading={submitting}
                 disabled={!selectionCompatibility.ok}
-                onClick={handleCreate}
+                onClick={() => handleCreate(false)}
               >
-                开始评测
+                {editingTaskId ? '保存修改' : '开始评测'}
               </Button>
             </Space>
           </div>
@@ -1033,6 +1180,38 @@ const EvaluationPage: React.FC = () => {
                   <span> 当前场景包含 {customPromptCount} 个业务自定义评测提示词，新建任务会冻结这些评测口径。</span>
                 )}
               </span>
+            }
+          />
+        )}
+        {rowIdsLoading && (
+          <Alert style={{ marginTop: 12 }} type="info" showIcon message="正在校验指定的行 ID..." />
+        )}
+        {!rowIdsLoading && rowIdCheck && (
+          <Alert
+            style={{ marginTop: 12 }}
+            type={
+              rowIdCheck.unmatched.length === 0
+                ? 'success'
+                : rowIdCheck.matched === 0
+                  ? 'error'
+                  : 'warning'
+            }
+            showIcon
+            message={
+              rowIdCheck.unmatched.length === 0
+                ? `行 ID 校验通过：${rowIdCheck.total} 个 ID 均在当前数据集中`
+                : rowIdCheck.matched === 0
+                  ? '所有指定的行 ID 都不在当前数据集中'
+                  : `${rowIdCheck.unmatched.length} 个行 ID 不在当前数据集中`
+            }
+            description={
+              rowIdCheck.unmatched.length === 0
+                ? '执行时将按数据集原有顺序运行这些行。'
+                : `不存在的 ID：${rowIdCheck.unmatched.slice(0, 20).join(', ')}${rowIdCheck.unmatched.length > 20 ? ' …' : ''}。${
+                    rowIdCheck.matched > 0
+                      ? `其余 ${rowIdCheck.matched} 个有效 ID 会正常执行，这些无效 ID 将被忽略。`
+                      : '请修正后再保存或执行。'
+                  }`
             }
           />
         )}
