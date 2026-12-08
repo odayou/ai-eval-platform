@@ -49,6 +49,8 @@ class EvalRowResult(Base):
     row_index = Column(Integer, nullable=False)
     metric_scores = Column(JSON, nullable=True)
     endpoint_trace = Column(JSON, nullable=True)
+    # 执行时的输入行快照；write_back 模式或数据集后续编辑不影响报告保真
+    input_snapshot = Column(JSON, nullable=True)
     is_pass = Column(Boolean, nullable=True)
     execution_time_ms = Column(Integer, nullable=True)
     error = Column(Text, nullable=True)

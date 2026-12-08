@@ -158,6 +158,7 @@ def ensure_runtime_schema() -> None:
             "manual_note": "ALTER TABLE eval_row_results ADD COLUMN manual_note TEXT",
             "reviewed_at": "ALTER TABLE eval_row_results ADD COLUMN reviewed_at DATETIME",
             "endpoint_trace": "ALTER TABLE eval_row_results ADD COLUMN endpoint_trace JSON",
+            "input_snapshot": "ALTER TABLE eval_row_results ADD COLUMN input_snapshot JSON",
         }
         missing_sql = [sql for name, sql in additions.items() if name not in row_result_columns]
         if missing_sql:

@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
 import {
-  Tabs, Table, Card, Row, Col, Statistic, Tag, Button, Space, Select,
+  Tabs, Table, Card, Row, Col, Statistic, Tag, Button, Space, Select, Dropdown,
   Descriptions, Drawer, Typography, Spin, message, Progress, Divider, Tooltip, Alert, Modal, Input,
 } from 'antd';
 import {
   CheckCircleOutlined, CloseCircleOutlined, ExclamationCircleOutlined,
-  ArrowLeftOutlined, QuestionCircleOutlined, InfoCircleOutlined, DatabaseOutlined,
+  ArrowLeftOutlined, QuestionCircleOutlined, InfoCircleOutlined, DatabaseOutlined, DownloadOutlined,
 } from '@ant-design/icons';
 import { useParams, useNavigate } from 'react-router-dom';
 import type { ReportSummary, EvalRowResult, PaginatedResponse, Dataset, DatasetRow, EvalTask, ReportCompareResponse, ReportCompareRowItem } from '../types';
@@ -170,6 +170,7 @@ const ReportDetailPage: React.FC = () => {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedRow, setSelectedRow] = useState<EvalRowResult | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [helpMetric, setHelpMetric] = useState<string | null>(null);
   const [reviewSaving, setReviewSaving] = useState(false);
   const [datasetModalOpen, setDatasetModalOpen] = useState(false);
@@ -203,6 +204,27 @@ const ReportDetailPage: React.FC = () => {
       setRows(data.items || []); setRowsTotal(data.total || 0);
     } catch { message.error('加载明细失败'); } finally { setRowsLoading(false); }
   }, [evalId, page, pageSize, statusFilter]);
+
+  const handleExportDetail = async (format: 'csv' | 'json') => {
+    setExporting(true);
+    try {
+      const result = await api.exportReportDetail(evalId, format, statusFilter);
+      const blobUrl = window.URL.createObjectURL(result.blob);
+      const link = document.createElement('a');
+      const matched = (result.contentDisposition || '').match(/filename="?([^"]+)"?/);
+      link.href = blobUrl;
+      link.download = matched?.[1] || `report-${evalId}.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(blobUrl);
+      message.success(`已导出 ${format.toUpperCase()} 文件`);
+    } catch {
+      message.error('导出失败');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   useEffect(() => { fetchSummary(); }, [fetchSummary]);
   useEffect(() => { fetchRows(); }, [fetchRows]);
@@ -990,12 +1012,25 @@ const ReportDetailPage: React.FC = () => {
             key: 'detail', label: '逐条明细',
             children: (
               <div>
-                <Space style={{ marginBottom: 16 }}>
-                  <Text>状态筛选:</Text>
-                  <Select style={{ width: 140 }} allowClear placeholder="全部" value={statusFilter}
-                    onChange={(v) => { setStatusFilter(v); setPage(1); }}
-                    options={[{ label: '通过', value: 'pass' }, { label: '不通过', value: 'fail' }, { label: '错误', value: 'error' }]}
-                  />
+                <Space style={{ marginBottom: 16, width: '100%', justifyContent: 'space-between' }}>
+                  <Space>
+                    <Text>状态筛选:</Text>
+                    <Select style={{ width: 140 }} allowClear placeholder="全部" value={statusFilter}
+                      onChange={(v) => { setStatusFilter(v); setPage(1); }}
+                      options={[{ label: '通过', value: 'pass' }, { label: '不通过', value: 'fail' }, { label: '错误', value: 'error' }]}
+                    />
+                  </Space>
+                  <Dropdown
+                    menu={{
+                      items: [
+                        { key: 'csv', label: '导出 CSV' },
+                        { key: 'json', label: '导出 JSON' },
+                      ],
+                      onClick: ({ key }) => handleExportDetail(key as 'csv' | 'json'),
+                    }}
+                  >
+                    <Button icon={<DownloadOutlined />} loading={exporting}>导出明细</Button>
+                  </Dropdown>
                 </Space>
                 <Table rowKey="id" loading={rowsLoading} columns={detailColumns} dataSource={rows} scroll={{ x: 'max-content' }}
                   pagination={{ current: page, pageSize, total: rowsTotal, showSizeChanger: true, showTotal: (t) => `共 ${t} 条`,

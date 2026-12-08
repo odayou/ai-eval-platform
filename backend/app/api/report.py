@@ -1,6 +1,10 @@
+import csv
+import io
+import json
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import Integer, func
 from sqlalchemy.orm import Session, joinedload
 
@@ -120,6 +124,174 @@ def _load_report_row_stats(db: Session, task_ids: list[int]) -> dict[int, dict]:
         }
         for row in rows
     }
+
+
+def _ordered_keys(primary: list[str], sources: list[dict]) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for key in primary:
+        name = str(key)
+        if name and name not in seen:
+            keys.append(name)
+            seen.add(name)
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in source.keys():
+            name = str(key)
+            if name not in seen:
+                keys.append(name)
+                seen.add(name)
+    return keys
+
+
+def _csv_cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, dict, tuple)):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _apply_report_status_filter(query, status: str | None):
+    if status == "pass":
+        return query.filter(EvalRowResult.is_pass.is_(True))  # noqa: E712
+    if status == "fail":
+        return query.filter(EvalRowResult.is_pass.is_(False))  # noqa: E712
+    if status == "error":
+        return query.filter(EvalRowResult.error.isnot(None))
+    return query
+
+
+def _build_report_export(task: EvalTask, rows: list[EvalRowResult]):
+    data_sources: list[dict] = []
+    traces: list[dict] = []
+    extracted_maps: list[dict] = []
+    score_maps: list[dict] = []
+    snapshots: list[dict | None] = []
+
+    for row in rows:
+        snapshot = row.input_snapshot if isinstance(row.input_snapshot, dict) else None
+        snapshots.append(snapshot)
+        if snapshot is not None:
+            data_sources.append(snapshot)
+        elif row.dataset_row is not None and isinstance(row.dataset_row.data, dict):
+            data_sources.append(row.dataset_row.data)
+        else:
+            data_sources.append({})
+
+        trace = row.endpoint_trace if isinstance(row.endpoint_trace, dict) else {}
+        traces.append(trace)
+        extracted = trace.get("extracted_fields")
+        extracted_maps.append(extracted if isinstance(extracted, dict) else {})
+        score_maps.append(row.metric_scores if isinstance(row.metric_scores, dict) else {})
+
+    schema_names: list[str] = []
+    field_schema = task.dataset.field_schema if task.dataset else None
+    if isinstance(field_schema, list):
+        for field in field_schema:
+            if isinstance(field, dict) and field.get("name"):
+                schema_names.append(str(field["name"]))
+
+    data_fields = _ordered_keys(schema_names, data_sources)
+    extracted_fields = _ordered_keys([], extracted_maps)
+    summary_names = list((task.summary_scores or {}).keys())
+    metric_names = _ordered_keys(summary_names, score_maps)
+
+    fixed_columns = [
+        "row_id",
+        "row_index",
+        "status",
+        "is_pass",
+        "input_source",
+        "error",
+        "execution_time_ms",
+        "manual_status",
+        "manual_score",
+        "manual_tags",
+        "manual_note",
+        "reviewed_at",
+    ]
+    model_fixed_columns = [
+        "model__status",
+        "model__status_code",
+        "model__latency_ms",
+        "model__request_body",
+        "model__raw_response",
+        "model__mapping_errors",
+        "model__error",
+    ]
+    columns = (
+        fixed_columns
+        + [f"data__{name}" for name in data_fields]
+        + model_fixed_columns
+        + [f"model__extracted__{name}" for name in extracted_fields]
+        + [part for name in metric_names for part in (f"score__{name}", f"reason__{name}")]
+    )
+
+    records: list[dict] = []
+    for index, row in enumerate(rows):
+        snapshot = snapshots[index]
+        source = data_sources[index]
+        trace = traces[index]
+        extracted = extracted_maps[index]
+        scores = score_maps[index]
+
+        if row.error:
+            status_label = "异常"
+        elif row.is_pass is True:
+            status_label = "通过"
+        elif row.is_pass is False:
+            status_label = "不通过"
+        else:
+            status_label = "未评测"
+
+        record = {
+            "row_id": row.dataset_row_id,
+            "row_index": row.row_index,
+            "status": status_label,
+            "is_pass": row.is_pass,
+            "input_source": "execution_snapshot" if snapshot is not None else "current_dataset_row",
+            "error": row.error,
+            "execution_time_ms": row.execution_time_ms,
+            "manual_status": row.manual_status,
+            "manual_score": row.manual_score,
+            "manual_tags": row.manual_tags,
+            "manual_note": row.manual_note,
+            "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
+        }
+        for name in data_fields:
+            record[f"data__{name}"] = source.get(name)
+
+        trace_values = {
+            "model__status": trace.get("status"),
+            "model__status_code": trace.get("status_code"),
+            "model__latency_ms": trace.get("latency_ms"),
+            "model__request_body": trace.get("request_body"),
+            "model__raw_response": trace.get("raw_response"),
+            "model__mapping_errors": trace.get("mapping_errors"),
+            "model__error": trace.get("error"),
+        }
+        record.update(trace_values)
+        for name in extracted_fields:
+            record[f"model__extracted__{name}"] = extracted.get(name)
+
+        for name in metric_names:
+            item = scores.get(name)
+            if isinstance(item, dict):
+                record[f"score__{name}"] = item.get("score")
+                record[f"reason__{name}"] = item.get("reason")
+            else:
+                record[f"score__{name}"] = item
+                record[f"reason__{name}"] = None
+
+        records.append(record)
+
+    return columns, records
 
 
 @router.get("/{eval_id}/summary", response_model=ReportSummary)
@@ -246,12 +418,7 @@ def get_report_rows(
     )
 
     # Optional filter by pass/fail status
-    if status == "pass":
-        query = query.filter(EvalRowResult.is_pass == True)  # noqa: E712
-    elif status == "fail":
-        query = query.filter(EvalRowResult.is_pass == False)  # noqa: E712
-    elif status == "error":
-        query = query.filter(EvalRowResult.error.isnot(None))
+    query = _apply_report_status_filter(query, status)
 
     total = query.count()
     offset = (page - 1) * page_size
@@ -268,6 +435,59 @@ def get_report_rows(
         page=page,
         page_size=page_size,
         items=items,
+    )
+
+
+@router.get("/{eval_id}/export")
+def export_report_rows(
+    eval_id: int,
+    format: str = Query("csv"),
+    status: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    task = (
+        db.query(EvalTask)
+        .options(joinedload(EvalTask.dataset))
+        .filter(EvalTask.id == eval_id)
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="Evaluation task not found")
+
+    query = _apply_report_status_filter(
+        db.query(EvalRowResult)
+        .options(joinedload(EvalRowResult.dataset_row))
+        .filter(EvalRowResult.eval_task_id == eval_id),
+        status,
+    )
+    rows = query.order_by(EvalRowResult.row_index).all()
+    columns, records = _build_report_export(task, rows)
+    export_format = (format or "csv").lower()
+    filename = f"report-{eval_id}.{export_format}"
+
+    if export_format == "json":
+        payload = json.dumps(records, ensure_ascii=False, indent=2)
+        return StreamingResponse(
+            iter([payload.encode("utf-8")]),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    if export_format == "csv":
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for record in records:
+            writer.writerow({key: _csv_cell(record.get(key)) for key in columns})
+        return StreamingResponse(
+            iter([buffer.getvalue().encode("utf-8-sig")]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    raise HTTPException(
+        status_code=422,
+        detail="Unsupported export format. Please choose csv or json.",
     )
 
 

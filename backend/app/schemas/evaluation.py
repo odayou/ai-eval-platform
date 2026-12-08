@@ -115,6 +115,7 @@ class EvalRowResultResponse(BaseModel):
     row_index: int
     metric_scores: Optional[Dict[str, Any]] = None
     endpoint_trace: Optional[Dict[str, Any]] = None
+    input_snapshot: Optional[Dict[str, Any]] = None
     is_pass: Optional[bool] = None
     execution_time_ms: Optional[int] = None
     error: Optional[str] = None

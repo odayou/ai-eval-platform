@@ -562,6 +562,7 @@ def test_endpoint_evaluation_can_write_back_extracted_fields(
 
     from app.core.evaluation_engine import run_evaluation
     from app.models.dataset import Dataset, DatasetRow
+    from app.models.evaluation import EvalRowResult
 
     llm, dataset, scenario = _setup_eval_prerequisites(client, test_llm_payload)
     row = db.query(DatasetRow).filter(DatasetRow.dataset_id == dataset["id"]).first()
@@ -605,6 +606,9 @@ def test_endpoint_evaluation_can_write_back_extracted_fields(
     ).json()
     TestingSession = sessionmaker(bind=db.get_bind())
     asyncio.run(run_evaluation(task["id"], TestingSession))
+
+    snapshot_result = db.query(EvalRowResult).filter(EvalRowResult.eval_task_id == task["id"]).one()
+    assert snapshot_result.input_snapshot["response"] == "old"
 
     db.expire_all()
     updated_row = db.query(DatasetRow).filter(DatasetRow.dataset_id == dataset["id"]).one()

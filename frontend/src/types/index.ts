@@ -142,6 +142,7 @@ export interface EvalRowResult {
   row_index: number;
   metric_scores: Record<string, { score: number | null; reason: string }>;
   endpoint_trace?: Record<string, any> | null;
+  input_snapshot?: Record<string, any> | null;
   is_pass: boolean | null;
   execution_time_ms: number | null;
   error: string | null;

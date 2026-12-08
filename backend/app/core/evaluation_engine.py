@@ -1118,6 +1118,7 @@ async def run_evaluation(task_id: int, session_factory) -> None:
                 is_pass,
                 execution_time_ms,
                 endpoint_trace=endpoint_trace,
+                input_snapshot=dict(base_row_data),
             )
 
             task.completed_rows = idx + 1
@@ -1184,6 +1185,7 @@ def _persist_row_result(
     is_pass: bool,
     execution_time_ms: int,
     endpoint_trace: dict | None = None,
+    input_snapshot: dict | None = None,
 ) -> None:
     """Create an EvalRowResult and add it to the session (caller commits)."""
     from app.models.evaluation import EvalRowResult
@@ -1194,6 +1196,7 @@ def _persist_row_result(
         row_index=dataset_row.row_index,
         metric_scores=metric_scores,
         endpoint_trace=endpoint_trace,
+        input_snapshot=input_snapshot,
         is_pass=is_pass,
         execution_time_ms=execution_time_ms,
         error=error,

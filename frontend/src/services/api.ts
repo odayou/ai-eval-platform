@@ -164,6 +164,14 @@ export const updateReportRowReview = (evalId: number, rowId: number, data: any) 
   api.patch(`/reports/${evalId}/rows/${rowId}/review`, data).then(r => r.data);
 export const compareReport = (evalId: number, baselineEvalId: number) =>
   api.get(`/reports/${evalId}/compare`, { params: { baseline_eval_id: baselineEvalId } }).then(r => r.data);
+export const exportReportDetail = (evalId: number, format: 'csv' | 'json', status?: string) =>
+  api.get(`/reports/${evalId}/export`, {
+    params: { format, status: status || undefined },
+    responseType: 'blob',
+  }).then(r => ({
+    blob: r.data as Blob,
+    contentDisposition: r.headers['content-disposition'] as string | undefined,
+  }));
 
 // ======================== Blind Test ========================
 

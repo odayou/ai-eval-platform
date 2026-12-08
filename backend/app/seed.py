@@ -1209,6 +1209,8 @@ def run_seed(db: Session) -> None:
     ]
     for row_result, extra_scores in zip(eval_row_results, extra_rag_scores):
         row_result.metric_scores.update(extra_scores)
+    for row_result, dataset_row in zip(eval_row_results, dataset_rows):
+        row_result.input_snapshot = dict(dataset_row.data or {})
 
     db.add_all(eval_row_results)
 
