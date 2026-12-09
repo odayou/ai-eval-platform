@@ -1,0 +1,292 @@
+"""平台内置 Thinker：通过外部 LLMConfig / EndpointTarget 生成结构化工件。
+
+Thinker 只读取 dev baseline 的失败样本；holdout 明细不进入上下文，也不允许
+Thinker 自行发布或改写平台配置。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.orm import Session
+
+from app.core.endpoint_eval import extract_eval_fields, invoke_endpoint, parse_json_loose
+
+logger = logging.getLogger(__name__)
+
+THINKER_SYSTEM_PROMPT = """你是提示词优化助手。只输出严格 JSON 对象，不要输出 Markdown 或解释。
+字段必须为 diagnosis / hypothesis / annotation_candidates / prompt_patch / confidence / rationale。
+diagnosis.evidence_row_ids 与 annotation_candidates[].row_id 必须来自输入中的 dev 样本。
+prompt_patch.type 只能是 replace_text 或 full_rewrite；replace_text 的 old_text 必须在当前提示词正文中唯一出现。
+不要输出 holdout 相关内容，也不要尝试发布提示词。"""
+
+
+class DiagnosisArtifact(BaseModel):
+    failure_pattern: str = ""
+    root_cause: str = ""
+    evidence_row_ids: List[int] = Field(default_factory=list)
+    summary: str = ""
+
+
+class HypothesisArtifact(BaseModel):
+    statement: str = ""
+    expected_effect: str = ""
+    risk: str = ""
+
+
+class AnnotationCandidateArtifact(BaseModel):
+    row_id: int
+    expected_answer: str = ""
+    rationale: str = ""
+
+
+class PromptPatchArtifact(BaseModel):
+    type: Literal["replace_text", "full_rewrite"]
+    old_text: Optional[str] = None
+    new_text: str = ""
+
+    @field_validator("new_text")
+    @classmethod
+    def new_text_required(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("new_text 不能为空")
+        return value
+
+
+class ThinkerOutput(BaseModel):
+    diagnosis: DiagnosisArtifact = Field(default_factory=DiagnosisArtifact)
+    hypothesis: HypothesisArtifact = Field(default_factory=HypothesisArtifact)
+    annotation_candidates: List[AnnotationCandidateArtifact] = Field(default_factory=list)
+    prompt_patch: PromptPatchArtifact
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    rationale: str = ""
+
+    model_config = ConfigDict(extra="ignore")
+
+
+def parse_thinker_output(raw: str | None) -> ThinkerOutput:
+    payload = parse_json_loose(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("Thinker 输出不是 JSON 对象")
+    return ThinkerOutput.model_validate(payload)
+
+
+def validate_thinker_output(
+    output: ThinkerOutput,
+    current_prompt: str,
+    allowed_dev_row_ids: set[int],
+) -> None:
+    """平台侧校验：证据行、补丁定位与补丁类型。"""
+
+    if output.prompt_patch.type == "replace_text":
+        old_text = output.prompt_patch.old_text or ""
+        if not old_text:
+            raise ValueError("replace_text 补丁缺少 old_text")
+        if current_prompt.count(old_text) != 1:
+            raise ValueError("replace_text 的 old_text 必须在当前提示词中唯一存在")
+    elif output.prompt_patch.type == "full_rewrite":
+        output.prompt_patch.old_text = None
+
+    evidence = set(output.diagnosis.evidence_row_ids)
+    invalid_evidence = evidence - allowed_dev_row_ids
+    if invalid_evidence:
+        raise ValueError(f"诊断证据包含非 dev 数据集行: {sorted(invalid_evidence)}")
+
+    invalid_annotations = {
+        item.row_id for item in output.annotation_candidates
+    } - allowed_dev_row_ids
+    if invalid_annotations:
+        raise ValueError(f"标注建议包含非 dev 数据集行: {sorted(invalid_annotations)}")
+
+
+def apply_prompt_patch(current_prompt: str, patch: PromptPatchArtifact) -> str:
+    if patch.type == "replace_text":
+        old_text = patch.old_text or ""
+        if current_prompt.count(old_text) != 1:
+            raise ValueError("replace_text 的 old_text 必须在当前提示词中唯一存在")
+        return current_prompt.replace(old_text, patch.new_text, 1)
+    return patch.new_text
+
+
+def build_thinker_payload(
+    db: Session,
+    baseline_task: Any,
+    current_prompt: str,
+    previous_iterations: List[Any],
+    max_rows: int,
+    max_context_chars: int,
+) -> Dict[str, Any]:
+    """只汇总 dev baseline 失败样本；budget 超限时裁剪样本，不裁剪字段名。"""
+
+    from app.models.evaluation import EvalRowResult
+
+    failed_rows = (
+        db.query(EvalRowResult)
+        .filter(EvalRowResult.eval_task_id == baseline_task.id)
+        .filter(
+            (EvalRowResult.is_pass.is_(False)) | (EvalRowResult.error.isnot(None))
+        )
+        .order_by(EvalRowResult.row_index)
+        .limit(max(1, int(max_rows)))
+        .all()
+    )
+
+    def _snapshot(row: Any) -> Dict[str, Any]:
+        trace = row.endpoint_trace if isinstance(row.endpoint_trace, dict) else {}
+        extracted = trace.get("extracted_fields") if isinstance(trace.get("extracted_fields"), dict) else {}
+        return {
+            "dataset_row_id": row.dataset_row_id,
+            "row_index": row.row_index,
+            "input": row.input_snapshot if isinstance(row.input_snapshot, dict) else {},
+            "response": extracted.get("response"),
+            "extracted_fields": extracted,
+            "error": row.error,
+            "metric_scores": row.metric_scores or {},
+        }
+
+    def _pack(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "task": "propose_prompt_patch",
+            "campaign_context": {
+                "dev_baseline_eval_id": baseline_task.id,
+                "dev_row_ids": list(baseline_task.row_ids or []),
+            },
+            "context": {
+                "dev_baseline_report_summary": baseline_task.summary_scores or {},
+                "failed_rows": rows,
+                "current_prompt": current_prompt,
+                "metric_definitions": [
+                    item.get("metric_definition") or {}
+                    for item in (baseline_task.scenario_snapshot or {}).get("metrics") or []
+                ],
+                "historical_attempts": [
+                    {
+                        "iteration_no": getattr(item, "iteration_no", None),
+                        "diagnosis": item.diagnosis_json,
+                        "hypothesis": item.hypothesis_json,
+                        "decision": item.decision,
+                    }
+                    for item in previous_iterations
+                ],
+                "budget": {
+                    "max_rows": max_rows,
+                    "max_context_chars": max_context_chars,
+                },
+            },
+        }
+
+    rows = [_snapshot(row) for row in failed_rows]
+    payload = _pack(rows)
+    while len(json.dumps(payload, ensure_ascii=False)) > max_context_chars and rows:
+        rows = rows[:-1]
+        payload = _pack(rows)
+    return payload
+
+
+def _endpoint_config(target: Any) -> Dict[str, Any]:
+    return {
+        "endpoint_url": target.endpoint_url,
+        "transport_mode": target.transport_mode or "json",
+        "authorization": target.authorization or "",
+        "extra_headers": target.extra_headers or "{}",
+        "request_body_template": target.request_body_template or "",
+        "verify_ssl": target.verify_ssl is not False,
+    }
+
+
+async def call_thinker(db: Session, campaign: Any, payload: Dict[str, Any]) -> str:
+    """只调用平台配置的外部模型服务；默认 LLMConfig，显式配置时走 EndpointTarget。"""
+
+    payload_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    if campaign.thinker_endpoint_id:
+        from app.models.endpoint_target import EndpointTarget
+
+        target = (
+            db.query(EndpointTarget)
+            .filter(EndpointTarget.id == campaign.thinker_endpoint_id)
+            .first()
+        )
+        if target is None:
+            raise ValueError("Thinker endpoint 不存在")
+        response_payload = await invoke_endpoint(
+            {"user_input": payload_text, **payload},
+            _endpoint_config(target),
+        )
+        extracted, _mapping_errors = extract_eval_fields(
+            response_payload,
+            target.response_mapping or {},
+        )
+        raw = extracted.get("response") or response_payload.get("answer") or response_payload.get("raw_response")
+        if not raw:
+            raise ValueError("Thinker endpoint 未返回可解析内容")
+        return str(raw)
+
+    if not campaign.thinker_llm_config_id:
+        raise ValueError("请先配置 Thinker LLM 或 Thinker Endpoint")
+
+    from app.models.llm_config import LLMConfig
+    from openai import AsyncOpenAI
+
+    llm_config = (
+        db.query(LLMConfig)
+        .filter(LLMConfig.id == campaign.thinker_llm_config_id)
+        .first()
+    )
+    if llm_config is None:
+        raise ValueError("Thinker LLM 配置不存在")
+
+    client = AsyncOpenAI(
+        base_url=llm_config.api_base_url,
+        api_key=llm_config.api_key,
+        timeout=180,
+        max_retries=1,
+    )
+    messages = [
+        {"role": "system", "content": THINKER_SYSTEM_PROMPT},
+        {"role": "user", "content": payload_text},
+    ]
+    try:
+        response = await client.chat.completions.create(
+            model=llm_config.model_name,
+            messages=messages,
+            temperature=llm_config.temperature if llm_config.temperature is not None else 0.01,
+            max_tokens=min(int(llm_config.max_tokens or 2048), 4096),
+            response_format={"type": "json_object"},
+        )
+    except Exception as exc:
+        logger.warning("Thinker JSON mode failed, retrying without response_format: %s", exc)
+        response = await client.chat.completions.create(
+            model=llm_config.model_name,
+            messages=messages,
+            temperature=llm_config.temperature if llm_config.temperature is not None else 0.01,
+            max_tokens=min(int(llm_config.max_tokens or 2048), 4096),
+        )
+    return response.choices[0].message.content or ""
+
+
+async def think_with_retry(
+    db: Session,
+    campaign: Any,
+    payload: Dict[str, Any],
+    current_prompt: str,
+    allowed_dev_row_ids: set[int],
+    max_calls: int,
+) -> tuple[ThinkerOutput, str]:
+    """解析失败最多重试 2 次（总调用次数受门禁策略限制）。"""
+
+    last_error: Exception | None = None
+    attempts = max(1, min(int(max_calls), 3))
+    for _ in range(attempts):
+        try:
+            raw = await call_thinker(db, campaign, payload)
+            output = parse_thinker_output(raw)
+            validate_thinker_output(output, current_prompt, allowed_dev_row_ids)
+            return output, raw
+        except Exception as exc:
+            last_error = exc
+            logger.warning("Thinker 输出校验失败: %s", exc)
+    raise ValueError(f"Thinker 结构化输出校验失败（已尝试 {attempts} 次）: {last_error}")

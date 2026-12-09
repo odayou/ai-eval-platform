@@ -27,6 +27,8 @@ class EvalTaskCreate(BaseModel):
     target_config: Optional[Dict[str, Any]] = None
     response_mapping: Optional[Dict[str, Any]] = None
     result_save_mode: Literal["task_only", "write_back"] = "task_only"
+    # 保留字段 __prompt__ + 提示词版本 id；被测模板须包含 {{__prompt__}}
+    prompt_injection: Optional[Dict[str, Any]] = None
     metric_overrides: Optional[List[MetricOverridePayload]] = None
     # 单次覆盖全局 RUN_EVAL_ON_CREATE：false = 只保存草稿不执行
     auto_run: Optional[bool] = None
@@ -72,6 +74,7 @@ class EvalTaskBrief(BaseModel):
     target_config: Optional[Dict[str, Any]] = None
     response_mapping: Optional[Dict[str, Any]] = None
     result_save_mode: Optional[str] = "task_only"
+    prompt_injection: Optional[Dict[str, Any]] = None
 
     model_config = ConfigDict(from_attributes=True)
 

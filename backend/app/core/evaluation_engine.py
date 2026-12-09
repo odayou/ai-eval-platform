@@ -752,6 +752,7 @@ async def run_evaluation(task_id: int, session_factory) -> None:
     endpoint. ``session_factory`` is the sync ``SessionLocal`` class, so the
     background runner opens its own session.
     """
+    from app.core.prompt_injection import resolve_prompt_content
     from app.models.dataset import DatasetRow
     from app.models.evaluation import EvalTask
     from app.models.metric_definition import MetricDefinition
@@ -830,6 +831,11 @@ async def run_evaluation(task_id: int, session_factory) -> None:
         scenario_snapshot = task.scenario_snapshot or {}
         llm_config = task.llm_config
         evaluation_mode = task.evaluation_mode or "offline"
+        prompt_content = (
+            resolve_prompt_content(db, task.prompt_injection)
+            if evaluation_mode == "endpoint"
+            else None
+        )
 
         scenario_metrics = snapshot_to_scenario_metrics(scenario_snapshot)
         if not scenario_metrics:
@@ -954,8 +960,12 @@ async def run_evaluation(task_id: int, session_factory) -> None:
                 try:
                     _log(task, "  ▸ 调用被测业务接口...")
                     db.commit()
+                    # 提示词只参与请求渲染；input_snapshot 仍保存原始数据集行
+                    invoke_data = dict(base_row_data)
+                    if prompt_content is not None:
+                        invoke_data["__prompt__"] = prompt_content
                     response_payload = await invoke_endpoint(
-                        base_row_data,
+                        invoke_data,
                         task.target_config or {},
                     )
                     extract_debug: dict[str, t.Any] = {}

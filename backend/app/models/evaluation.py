@@ -31,6 +31,8 @@ class EvalTask(Base):
     target_config = Column(JSON, nullable=True)
     response_mapping = Column(JSON, nullable=True)
     result_save_mode = Column(String(50), default="task_only")
+    # {"field": "__prompt__", "prompt_version_id": 123}；执行时注入提示词正文
+    prompt_injection = Column(JSON, nullable=True)
     logs = Column(Text, default="")
 
     dataset = relationship("Dataset")

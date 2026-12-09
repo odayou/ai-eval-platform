@@ -19,5 +19,7 @@ class EndpointTarget(Base):
     verify_ssl = Column(Boolean, default=True, nullable=False)
     response_mapping = Column(JSON, nullable=True)
     default_test_input = Column(Text, nullable=True)
+    # 生产当前指向的已发布提示词版本；发布/回滚只切换这个指针
+    current_prompt_version_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=func.now())
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now())

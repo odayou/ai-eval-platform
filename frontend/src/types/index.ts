@@ -128,6 +128,7 @@ export interface EvalTask {
   target_config?: Record<string, any> | null;
   response_mapping?: Record<string, any> | null;
   result_save_mode?: 'task_only' | 'write_back';
+  prompt_injection?: { field: string; prompt_version_id: number } | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
@@ -306,6 +307,115 @@ export interface BlindTestSummary {
   ties: number;
   both_bad: number;
   no_answer_rows: number;
+}
+
+// ======================== Prompt Optimization ========================
+
+export interface PromptVersion {
+  id: number;
+  name: string;
+  version?: string | null;
+  content: string;
+  parent_version_id?: number | null;
+  status: string;
+  change_summary?: string | null;
+  source_iteration_id?: number | null;
+  created_at: string;
+}
+
+export interface GatePolicy {
+  id: number;
+  name: string;
+  description?: string | null;
+  min_sample_size: number;
+  min_pass_rate: number;
+  min_pass_rate_delta: number;
+  max_error_rate: number;
+  core_metric_names: string[];
+  max_core_metric_regression: number;
+  slice_field?: string | null;
+  min_slice_sample_size: number;
+  max_slice_regression: number;
+  holdout_pass_rate_tolerance: number;
+  max_latency_ratio: number;
+  max_latency_ms?: number | null;
+  max_cost?: number | null;
+  require_holdout_pass: boolean;
+  max_iterations: number;
+  max_thinker_calls_per_iteration: number;
+  max_thinker_rows: number;
+  max_context_chars: number;
+  auto_publish: boolean;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface OptimizationCampaign {
+  id: number;
+  name: string;
+  description?: string | null;
+  status: string;
+  subject_endpoint_id: number;
+  thinker_llm_config_id?: number | null;
+  thinker_endpoint_id?: number | null;
+  dev_baseline_eval_id: number;
+  holdout_baseline_eval_id?: number | null;
+  initial_prompt_version_id: number;
+  current_prompt_version_id?: number | null;
+  published_prompt_version_id?: number | null;
+  gate_policy_id: number;
+  max_iterations: number;
+  current_iteration: number;
+  split_snapshot?: Record<string, any> | null;
+  publish_history?: Array<Record<string, any>> | null;
+  created_at: string;
+  updated_at?: string | null;
+  best_prompt_version_id?: number | null;
+  last_gate_result?: Record<string, any> | null;
+}
+
+export interface OptimizationIteration {
+  id: number;
+  campaign_id: number;
+  iteration_no: number;
+  status: string;
+  diagnosis_json?: Record<string, any> | null;
+  hypothesis_json?: Record<string, any> | null;
+  annotation_candidates_json?: Array<Record<string, any>> | null;
+  confirmed_annotations_json?: Array<Record<string, any>> | null;
+  prompt_patch_json?: Record<string, any> | null;
+  base_prompt_version_id?: number | null;
+  candidate_prompt_version_id?: number | null;
+  eval_task_id?: number | null;
+  holdout_eval_task_id?: number | null;
+  holdout_attempts: number;
+  report_summary_snapshot?: Record<string, any> | null;
+  gate_result_json?: Record<string, any> | null;
+  decision?: string | null;
+  decision_reason?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+  base_prompt_content?: string | null;
+  candidate_prompt_content?: string | null;
+  eval_task_status?: string | null;
+  eval_task_pass_rate?: number | null;
+  holdout_task_status?: string | null;
+}
+
+export interface CampaignDetail {
+  campaign: OptimizationCampaign;
+  gate_policy: GatePolicy;
+  prompt_versions: PromptVersion[];
+  iterations: OptimizationIteration[];
+}
+
+export interface OptimizationIteratePayload {
+  use_thinker: boolean;
+  diagnosis_json?: Record<string, any>;
+  hypothesis_json?: Record<string, any>;
+  annotation_candidates_json?: Array<Record<string, any>>;
+  prompt_patch_json?: Record<string, any>;
+  note?: string;
 }
 
 export interface PaginatedResponse<T> {

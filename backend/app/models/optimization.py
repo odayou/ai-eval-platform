@@ -1,0 +1,128 @@
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+
+from app.core.database import Base
+
+
+class PromptVersion(Base):
+    """提示词正文版本；请求模板通过 {{__prompt__}} 引用，二者分离。"""
+
+    __tablename__ = "prompt_versions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(200), nullable=False)
+    version = Column(String(100), nullable=True)
+    content = Column(Text, nullable=False)
+    parent_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
+    status = Column(String(50), default="draft", nullable=False)
+    change_summary = Column(Text, nullable=True)
+    source_iteration_id = Column(Integer, nullable=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=func.now())
+
+    children = relationship("PromptVersion", remote_side=[id], uselist=True)
+
+
+class GatePolicy(Base):
+    """发布门禁规则；所有判定由平台执行，模型不能绕过。"""
+
+    __tablename__ = "gate_policies"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(200), nullable=False, unique=True)
+    description = Column(Text, nullable=True)
+    min_sample_size = Column(Integer, default=50, nullable=False)
+    min_pass_rate = Column(Float, default=0.85, nullable=False)
+    min_pass_rate_delta = Column(Float, default=0.03, nullable=False)
+    max_error_rate = Column(Float, default=0.02, nullable=False)
+    core_metric_names = Column(JSON, nullable=True)
+    max_core_metric_regression = Column(Float, default=0.02, nullable=False)
+    slice_field = Column(String(100), nullable=True)
+    min_slice_sample_size = Column(Integer, default=10, nullable=False)
+    max_slice_regression = Column(Float, default=0.05, nullable=False)
+    holdout_pass_rate_tolerance = Column(Float, default=0.01, nullable=False)
+    max_latency_ratio = Column(Float, default=1.2, nullable=False)
+    max_latency_ms = Column(Integer, nullable=True)
+    max_cost = Column(Float, nullable=True)
+    require_holdout_pass = Column(Boolean, default=False, nullable=False)
+    max_iterations = Column(Integer, default=5, nullable=False)
+    max_thinker_calls_per_iteration = Column(Integer, default=3, nullable=False)
+    max_thinker_rows = Column(Integer, default=30, nullable=False)
+    max_context_chars = Column(Integer, default=60000, nullable=False)
+    auto_publish = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=func.now())
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+
+class OptimizationCampaign(Base):
+    """一次提示词自优化任务。"""
+
+    __tablename__ = "optimization_campaigns"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+    status = Column(String(50), default="CREATED", nullable=False)
+    subject_endpoint_id = Column(Integer, ForeignKey("endpoint_targets.id"), nullable=False)
+    thinker_llm_config_id = Column(Integer, ForeignKey("llm_configs.id"), nullable=True)
+    thinker_endpoint_id = Column(Integer, ForeignKey("endpoint_targets.id"), nullable=True)
+    dev_baseline_eval_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=False)
+    holdout_baseline_eval_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=True)
+    dev_dataset_version_id = Column(Integer, nullable=True)
+    holdout_dataset_version_id = Column(Integer, nullable=True)
+    initial_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=False)
+    current_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
+    published_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
+    gate_policy_id = Column(Integer, ForeignKey("gate_policies.id"), nullable=False)
+    max_iterations = Column(Integer, default=5, nullable=False)
+    current_iteration = Column(Integer, default=0, nullable=False)
+    split_snapshot = Column(JSON, nullable=True)
+    publish_history = Column(JSON, nullable=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=func.now())
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+    subject_endpoint = relationship("EndpointTarget", foreign_keys=[subject_endpoint_id])
+    thinker_endpoint = relationship("EndpointTarget", foreign_keys=[thinker_endpoint_id])
+    dev_baseline = relationship("EvalTask", foreign_keys=[dev_baseline_eval_id])
+    holdout_baseline = relationship("EvalTask", foreign_keys=[holdout_baseline_eval_id])
+    gate_policy = relationship("GatePolicy")
+    iterations = relationship(
+        "OptimizationIteration",
+        back_populates="campaign",
+        cascade="all, delete-orphan",
+        order_by="OptimizationIteration.iteration_no",
+    )
+
+
+class OptimizationIteration(Base):
+    """每轮迭代的工件、评测、门禁和发布决策。"""
+
+    __tablename__ = "optimization_iterations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    campaign_id = Column(Integer, ForeignKey("optimization_campaigns.id"), nullable=False)
+    iteration_no = Column(Integer, nullable=False)
+    status = Column(String(50), default="PENDING", nullable=False)
+    diagnosis_json = Column(JSON, nullable=True)
+    hypothesis_json = Column(JSON, nullable=True)
+    annotation_candidates_json = Column(JSON, nullable=True)
+    confirmed_annotations_json = Column(JSON, nullable=True)
+    prompt_patch_json = Column(JSON, nullable=True)
+    base_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
+    candidate_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
+    eval_task_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=True)
+    holdout_eval_task_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=True)
+    holdout_attempts = Column(Integer, default=0, nullable=False)
+    report_summary_snapshot = Column(JSON, nullable=True)
+    gate_result_json = Column(JSON, nullable=True)
+    decision = Column(String(50), nullable=True)
+    decision_reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=func.now())
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+    campaign = relationship("OptimizationCampaign", back_populates="iterations")
+    eval_task = relationship("EvalTask", foreign_keys=[eval_task_id])
+    holdout_eval_task = relationship("EvalTask", foreign_keys=[holdout_eval_task_id])
+    candidate_prompt_version = relationship("PromptVersion", foreign_keys=[candidate_prompt_version_id])

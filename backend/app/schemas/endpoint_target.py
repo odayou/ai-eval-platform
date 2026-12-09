@@ -40,6 +40,7 @@ class EndpointTargetUpdate(BaseModel):
 class EndpointTargetResponse(EndpointTargetBase):
     id: int
     authorization_masked: str = ""
+    current_prompt_version_id: Optional[int] = None
     created_at: datetime
     updated_at: Optional[datetime] = None
 

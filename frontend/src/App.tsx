@@ -11,6 +11,7 @@ import {
   SlidersOutlined,
   ApiOutlined,
   ExperimentOutlined,
+  ThunderboltOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
 } from '@ant-design/icons';
@@ -27,6 +28,8 @@ import EvaluationPage from './pages/EvaluationPage';
 import ReportListPage from './pages/ReportListPage';
 import ReportDetailPage from './pages/ReportDetailPage';
 import BlindTestPage from './pages/BlindTestPage';
+import OptimizationListPage from './pages/OptimizationListPage';
+import OptimizationDetailPage from './pages/OptimizationDetailPage';
 
 const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
@@ -38,6 +41,7 @@ const menuItems = [
     label: '实验流程',
     children: [
       { key: '/workbench', icon: <ExperimentOutlined />, label: '评测实验工作台' },
+      { key: '/optimizations', icon: <ThunderboltOutlined />, label: '提示词优化' },
     ],
   },
   {
@@ -120,6 +124,8 @@ const App: React.FC = () => {
           <Content className="workspace-content">
             <Routes>
               <Route path="/workbench" element={<ExperimentWorkbenchPage />} />
+              <Route path="/optimizations" element={<OptimizationListPage />} />
+              <Route path="/optimizations/:id" element={<OptimizationDetailPage />} />
               <Route path="/llm-configs" element={<LLMConfigPage />} />
               <Route path="/datasets" element={<DatasetListPage />} />
               <Route path="/datasets/rag-builder" element={<RagDatasetBuilderPage />} />

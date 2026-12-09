@@ -80,6 +80,8 @@ def build_request_body(row_data: dict[str, t.Any], body_template: str | None) ->
         {
             "user_input": _as_text(row_data.get("user_input")),
             "question": _as_text(row_data.get("user_input")),
+            # 保留变量：提示词正文由 PromptVersion 注入，不写入数据集行
+            "__prompt__": _as_text(row_data.get("__prompt__")),
             "row_data": row_data,
         },
     )

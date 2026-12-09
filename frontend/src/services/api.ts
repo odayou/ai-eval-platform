@@ -186,4 +186,34 @@ export const voteBlindTestRow = (id: number, rowId: number, data: any) =>
 export const cancelBlindTest = (id: number) => api.post(`/blind-tests/${id}/cancel`).then(r => r.data);
 export const testBlindTestTarget = (data: any) => api.post('/blind-tests/test-target', data).then(r => r.data);
 
+// ======================== Prompt Optimization ========================
+
+export const listGatePolicies = () => api.get('/optimization/gate-policies').then(r => r.data);
+export const createGatePolicy = (data: any) => api.post('/optimization/gate-policies', data).then(r => r.data);
+export const updateGatePolicy = (id: number, data: any) => api.put(`/optimization/gate-policies/${id}`, data).then(r => r.data);
+
+export const listPromptVersions = (campaignId?: number) =>
+  api.get('/optimization/prompt-versions', { params: campaignId ? { campaign_id: campaignId } : undefined }).then(r => r.data);
+export const createPromptVersion = (data: any) => api.post('/optimization/prompt-versions', data).then(r => r.data);
+
+export const listOptimizationCampaigns = () => api.get('/optimization/campaigns').then(r => r.data);
+export const createOptimizationCampaign = (data: any) => api.post('/optimization/campaigns', data).then(r => r.data);
+export const getOptimizationCampaign = (id: number) => api.get(`/optimization/campaigns/${id}`).then(r => r.data);
+export const iterateOptimizationCampaign = (id: number, data: any) =>
+  api.post(`/optimization/campaigns/${id}/iterate`, data).then(r => r.data);
+export const acceptPromptPatch = (id: number, data: any) =>
+  api.post(`/optimization/campaigns/${id}/prompt-patches/accept`, data).then(r => r.data);
+export const getOptimizationIteration = (campaignId: number, iterationId: number) =>
+  api.get(`/optimization/campaigns/${campaignId}/iterations/${iterationId}`).then(r => r.data);
+export const refreshOptimizationIteration = (campaignId: number, iterationId: number) =>
+  api.post(`/optimization/campaigns/${campaignId}/iterations/${iterationId}/refresh`).then(r => r.data);
+export const decideOptimizationIteration = (campaignId: number, iterationId: number, data: any) =>
+  api.post(`/optimization/campaigns/${campaignId}/iterations/${iterationId}/decide`, data).then(r => r.data);
+export const confirmOptimizationAnnotations = (campaignId: number, data: any) =>
+  api.post(`/optimization/campaigns/${campaignId}/annotations/confirm`, data).then(r => r.data);
+export const publishOptimizationCampaign = (id: number, data: any = {}) =>
+  api.post(`/optimization/campaigns/${id}/publish`, data).then(r => r.data);
+export const rollbackOptimizationCampaign = (id: number, data: any = {}) =>
+  api.post(`/optimization/campaigns/${id}/rollback`, data).then(r => r.data);
+
 export default api;

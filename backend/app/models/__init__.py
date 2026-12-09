@@ -4,6 +4,12 @@ from app.models.metric_definition import MetricDefinition
 from app.models.endpoint_target import EndpointTarget
 from app.models.scenario import EvalScenario, ScenarioMetric
 from app.models.evaluation import EvalTask, EvalRowResult, BlindTestTask, BlindTestRowResult
+from app.models.optimization import (
+    PromptVersion,
+    GatePolicy,
+    OptimizationCampaign,
+    OptimizationIteration,
+)
 from app.models.rag_dataset_job import (
     RagDatasetJob,
     RagDatasetDocument,
@@ -23,6 +29,10 @@ __all__ = [
     "EvalRowResult",
     "BlindTestTask",
     "BlindTestRowResult",
+    "PromptVersion",
+    "GatePolicy",
+    "OptimizationCampaign",
+    "OptimizationIteration",
     "RagDatasetJob",
     "RagDatasetDocument",
     "RagDatasetChunk",

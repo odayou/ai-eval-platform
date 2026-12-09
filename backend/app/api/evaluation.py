@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.core.database import get_db, SessionLocal
 from app.core.evaluation_engine import scenario_needs_llm
 from app.core.metric_kinds import metric_needs_llm as classify_metric_needs_llm
+from app.core.prompt_injection import resolve_prompt_content, validate_prompt_injection
 from app.core.scenario_snapshot import build_scenario_snapshot, snapshot_to_scenario_metrics
 from app.models.evaluation import EvalTask
 from app.models.dataset import Dataset, DatasetRow
@@ -116,6 +117,20 @@ def _prepare_task_payload(payload: EvalTaskCreate, db: Session):
         payload.response_mapping = response_mapping
     _validate_endpoint_payload(payload)
 
+    endpoint_target = (
+        db.query(EndpointTarget)
+        .filter(EndpointTarget.id == payload.endpoint_target_id)
+        .first()
+        if payload.endpoint_target_id
+        else None
+    )
+    try:
+        prompt_injection = validate_prompt_injection(
+            db, payload.prompt_injection, target_config, endpoint_target
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     dataset = db.query(Dataset).filter(Dataset.id == payload.dataset_id).first()
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
@@ -165,7 +180,14 @@ def _prepare_task_payload(payload: EvalTaskCreate, db: Session):
         if len(existing_ids.intersection(selected_row_ids)) == 0:
             raise HTTPException(status_code=400, detail="指定的行 id 均不属于当前数据集")
 
-    return scenario, target_config, response_mapping, actual_row_count, selected_row_ids
+    return (
+        scenario,
+        target_config,
+        response_mapping,
+        actual_row_count,
+        selected_row_ids,
+        prompt_injection,
+    )
 
 
 def _task_total_rows(selected_row_ids: list[int] | None, actual_row_count: int) -> int:
@@ -187,9 +209,14 @@ def _get_pending_task(task_id: int, db: Session) -> EvalTask:
 
 @router.post("", response_model=EvalTaskResponse, status_code=201)
 async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_db)):
-    scenario, target_config, response_mapping, actual_row_count, selected_row_ids = (
-        _prepare_task_payload(payload, db)
-    )
+    (
+        scenario,
+        target_config,
+        response_mapping,
+        actual_row_count,
+        selected_row_ids,
+        prompt_injection,
+    ) = _prepare_task_payload(payload, db)
 
     task = EvalTask(
         name=payload.name,
@@ -205,6 +232,7 @@ async def create_evaluation(payload: EvalTaskCreate, db: Session = Depends(get_d
         target_config=target_config,
         response_mapping=response_mapping,
         result_save_mode=payload.result_save_mode,
+        prompt_injection=prompt_injection,
     )
     db.add(task)
     db.commit()
@@ -224,9 +252,14 @@ async def update_evaluation(
     """编辑未开始的任务：换配置后重新校验并重建场景快照。"""
 
     task = _get_pending_task(task_id, db)
-    scenario, target_config, response_mapping, actual_row_count, selected_row_ids = (
-        _prepare_task_payload(payload, db)
-    )
+    (
+        scenario,
+        target_config,
+        response_mapping,
+        actual_row_count,
+        selected_row_ids,
+        prompt_injection,
+    ) = _prepare_task_payload(payload, db)
 
     task.name = payload.name
     task.dataset_id = payload.dataset_id
@@ -240,6 +273,7 @@ async def update_evaluation(
     task.target_config = target_config
     task.response_mapping = response_mapping
     task.result_save_mode = payload.result_save_mode
+    task.prompt_injection = prompt_injection
 
     db.commit()
     db.refresh(task)
@@ -311,6 +345,20 @@ async def debug_evaluation_flow(payload: EvalDebugRequest, db: Session = Depends
         payload.response_mapping = response_mapping
     _validate_endpoint_payload(payload)
 
+    endpoint_target = (
+        db.query(EndpointTarget)
+        .filter(EndpointTarget.id == payload.endpoint_target_id)
+        .first()
+        if payload.endpoint_target_id
+        else None
+    )
+    try:
+        prompt_injection = validate_prompt_injection(
+            db, payload.prompt_injection, target_config, endpoint_target
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     dataset = db.query(Dataset).filter(Dataset.id == payload.dataset_id).first()
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
@@ -347,7 +395,11 @@ async def debug_evaluation_flow(payload: EvalDebugRequest, db: Session = Depends
     row_data = {**base_row_data, "_dataset_data": base_row_data}
     if payload.evaluation_mode == "endpoint":
         try:
-            response_payload = await invoke_endpoint(base_row_data, target_config or {})
+            invoke_data = dict(base_row_data)
+            prompt_content = resolve_prompt_content(db, prompt_injection)
+            if prompt_content is not None:
+                invoke_data["__prompt__"] = prompt_content
+            response_payload = await invoke_endpoint(invoke_data, target_config or {})
             extracted_fields, mapping_errors = extract_eval_fields(
                 response_payload,
                 response_mapping or {},
