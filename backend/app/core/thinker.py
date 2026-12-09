@@ -119,10 +119,11 @@ def build_thinker_payload(
     max_rows: int,
     max_context_chars: int,
 ) -> Dict[str, Any]:
-    """只汇总 dev baseline 失败样本；budget 超限时裁剪样本，不裁剪字段名。"""
+    """汇总 dev baseline 失败样本与 dev 已确认标注；holdout 不进入上下文。"""
 
     from app.models.evaluation import EvalRowResult
 
+    row_budget = max(1, int(max_rows))
     failed_rows = (
         db.query(EvalRowResult)
         .filter(EvalRowResult.eval_task_id == baseline_task.id)
@@ -130,9 +131,73 @@ def build_thinker_payload(
             (EvalRowResult.is_pass.is_(False)) | (EvalRowResult.error.isnot(None))
         )
         .order_by(EvalRowResult.row_index)
-        .limit(max(1, int(max_rows)))
+        .limit(row_budget)
         .all()
     )
+
+    dev_row_ids = {
+        int(value)
+        for value in (baseline_task.row_ids or [])
+        if value is not None
+    }
+    if not dev_row_ids:
+        dev_row_ids = {
+            int(row[0])
+            for row in db.query(EvalRowResult.dataset_row_id)
+            .filter(EvalRowResult.eval_task_id == baseline_task.id)
+            .all()
+        }
+
+    confirmed_annotations: List[Dict[str, Any]] = []
+    for item in previous_iterations:
+        for annotation in getattr(item, "confirmed_annotations_json", None) or []:
+            if not isinstance(annotation, dict):
+                continue
+            try:
+                row_id = int(annotation.get("row_id"))
+            except (TypeError, ValueError):
+                continue
+            if row_id not in dev_row_ids:
+                continue
+            confirmed_annotations.append(
+                {
+                    "iteration_no": getattr(item, "iteration_no", None),
+                    "row_id": row_id,
+                    "expected_answer": annotation.get("expected_answer") or "",
+                    "rationale": annotation.get("rationale") or "",
+                    "source": annotation.get("source") or "human",
+                    "confidence": annotation.get("confidence"),
+                }
+            )
+    # 独立标注表是确认标注的权威来源，历史 JSON 仅作兼容回退
+    from app.models.optimization import DatasetRowAnnotation
+
+    campaign_id = getattr(previous_iterations[0], "campaign_id", None) if previous_iterations else None
+    if campaign_id is not None:
+        persisted = (
+            db.query(DatasetRowAnnotation)
+            .filter(
+                DatasetRowAnnotation.campaign_id == campaign_id,
+                DatasetRowAnnotation.status == "confirmed",
+            )
+            .all()
+        )
+        annotation_map = {item["row_id"]: item for item in confirmed_annotations}
+        for record in persisted:
+            row_id = int(record.dataset_row_id)
+            if row_id not in dev_row_ids:
+                continue
+            annotation_map[row_id] = {
+                "iteration_no": getattr(record, "iteration_id", None),
+                "row_id": row_id,
+                "expected_answer": record.expected_answer or "",
+                "rationale": record.rationale or "",
+                "source": record.source or "human",
+                "confidence": record.confidence,
+            }
+        confirmed_annotations = list(annotation_map.values())
+
+    confirmed_annotations = confirmed_annotations[:row_budget]
 
     def _snapshot(row: Any) -> Dict[str, Any]:
         trace = row.endpoint_trace if isinstance(row.endpoint_trace, dict) else {}
@@ -147,16 +212,22 @@ def build_thinker_payload(
             "metric_scores": row.metric_scores or {},
         }
 
-    def _pack(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _pack(
+        rows: List[Dict[str, Any]],
+        annotations: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         return {
+            # EndpointTarget 没有 system message，指令随 payload 一起下发
+            "instruction": THINKER_SYSTEM_PROMPT,
             "task": "propose_prompt_patch",
             "campaign_context": {
                 "dev_baseline_eval_id": baseline_task.id,
-                "dev_row_ids": list(baseline_task.row_ids or []),
+                "dev_row_ids": sorted(dev_row_ids),
             },
             "context": {
                 "dev_baseline_report_summary": baseline_task.summary_scores or {},
                 "failed_rows": rows,
+                "confirmed_annotations": annotations,
                 "current_prompt": current_prompt,
                 "metric_definitions": [
                     item.get("metric_definition") or {}
@@ -179,10 +250,19 @@ def build_thinker_payload(
         }
 
     rows = [_snapshot(row) for row in failed_rows]
-    payload = _pack(rows)
-    while len(json.dumps(payload, ensure_ascii=False)) > max_context_chars and rows:
-        rows = rows[:-1]
-        payload = _pack(rows)
+    payload = _pack(rows, confirmed_annotations)
+    while (
+        len(json.dumps(payload, ensure_ascii=False)) > max_context_chars
+        and (rows or confirmed_annotations)
+    ):
+        # 先裁剪失败样本，再裁剪标注；两者都保留有限预算
+        if len(rows) > 1:
+            rows = rows[:-1]
+        elif confirmed_annotations:
+            confirmed_annotations = confirmed_annotations[:-1]
+        elif rows:
+            rows = rows[:-1]
+        payload = _pack(rows, confirmed_annotations)
     return payload
 
 

@@ -99,8 +99,15 @@ class OptimizationCampaignCreate(BaseModel):
     subject_endpoint_id: int
     thinker_llm_config_id: Optional[int] = None
     thinker_endpoint_id: Optional[int] = None
-    dev_baseline_eval_id: int
+    dev_baseline_eval_id: Optional[int] = None
     holdout_baseline_eval_id: Optional[int] = None
+    # 自动切分模式：提供数据集/场景/基线 LLM 后，平台自动创建 baseline 评测
+    dataset_id: Optional[int] = None
+    scenario_id: Optional[int] = None
+    baseline_llm_config_id: Optional[int] = None
+    split_field: Optional[str] = None
+    split_seed: Optional[str] = None
+    auto_run_baselines: bool = True
     initial_prompt_version_id: Optional[int] = None
     initial_prompt_name: Optional[str] = None
     initial_prompt_content: Optional[str] = None
@@ -111,6 +118,16 @@ class OptimizationCampaignCreate(BaseModel):
     def initial_prompt_required(self):
         if not self.name.strip():
             raise ValueError("name 不能为空")
+        if self.dev_baseline_eval_id is None:
+            missing = [
+                field for field, value in {
+                    "dataset_id": self.dataset_id,
+                    "scenario_id": self.scenario_id,
+                    "baseline_llm_config_id": self.baseline_llm_config_id,
+                }.items() if value is None
+            ]
+            if missing:
+                raise ValueError(f"自动切分模式缺少字段: {', '.join(missing)}")
         if self.initial_prompt_version_id is None and not (self.initial_prompt_content or "").strip():
             raise ValueError("请选择初始提示词版本，或填写 initial_prompt_content")
         if self.initial_prompt_version_id is None and not (self.initial_prompt_name or "").strip():
@@ -174,11 +191,60 @@ class OptimizationIterationBrief(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class DatasetRowAnnotationResponse(BaseModel):
+    id: int
+    campaign_id: int
+    iteration_id: Optional[int] = None
+    dataset_id: int
+    dataset_row_id: int
+    annotation_version_id: Optional[int] = None
+    expected_answer: Optional[str] = None
+    rationale: Optional[str] = None
+    status: str
+    source: str
+    confidence: Optional[float] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AnnotationVersionResponse(BaseModel):
+    id: int
+    campaign_id: int
+    iteration_id: Optional[int] = None
+    version: str
+    annotation_ids: List[int] = []
+    annotation_count: int
+    note: Optional[str] = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AuditLogResponse(BaseModel):
+    id: int
+    actor_type: str
+    actor_id: Optional[str] = None
+    action: str
+    resource_type: str
+    resource_id: Optional[str] = None
+    input_digest: Optional[str] = None
+    result_ref: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class CampaignDetailResponse(BaseModel):
     campaign: OptimizationCampaignBrief
     gate_policy: GatePolicyResponse
     prompt_versions: List[PromptVersionBrief]
     iterations: List[OptimizationIterationBrief]
+    annotations: List[DatasetRowAnnotationResponse] = []
+    annotation_versions: List[AnnotationVersionResponse] = []
+    audit_logs: List[AuditLogResponse] = []
 
 
 class IterateRequest(BaseModel):
@@ -207,4 +273,28 @@ class RollbackRequest(BaseModel):
 
 class AnnotationConfirmRequest(BaseModel):
     iteration_id: int
-    annotation_ids: List[int] = Field(default_factory=list)
+    # 新命名：语义是 dataset_row_id；annotation_ids 仅为旧客户端兼容
+    row_ids: Optional[List[int]] = None
+    annotation_ids: Optional[List[int]] = None
+
+    @model_validator(mode="after")
+    def resolve_row_ids(self):
+        if self.row_ids is None and self.annotation_ids is not None:
+            self.row_ids = self.annotation_ids
+        if self.row_ids is None:
+            self.row_ids = []
+        return self
+
+
+class AnnotationUpsertItem(BaseModel):
+    row_id: int
+    expected_answer: str = ""
+    rationale: str = ""
+    status: Literal["candidate", "confirmed", "rejected"] = "candidate"
+    source: Literal["human", "model"] = "human"
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
+class AnnotationUpsertRequest(BaseModel):
+    iteration_id: int
+    items: List[AnnotationUpsertItem] = Field(default_factory=list)

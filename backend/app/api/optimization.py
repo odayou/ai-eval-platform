@@ -1,26 +1,36 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import uuid
+from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.evaluation import _launch_evaluation
 from app.core.database import get_db
 from app.core.optimization_gate import compute_report_stats, evaluate_gate
 from app.core.prompt_injection import PROMPT_INJECTION_FIELD, template_has_placeholder
+from app.core.scenario_snapshot import build_scenario_snapshot
 from app.core.thinker import (
     PromptPatchArtifact,
     apply_prompt_patch,
     build_thinker_payload,
     think_with_retry,
 )
+from app.models.dataset import Dataset, DatasetRow
 from app.models.endpoint_target import EndpointTarget
 from app.models.evaluation import EvalRowResult, EvalTask
+from app.models.scenario import EvalScenario
 from app.models.llm_config import LLMConfig
 from app.models.optimization import (
+    AnnotationVersion,
+    AuditLog,
+    DatasetRowAnnotation,
     GatePolicy,
     OptimizationCampaign,
     OptimizationIteration,
@@ -28,7 +38,11 @@ from app.models.optimization import (
 )
 from app.schemas.optimization import (
     AnnotationConfirmRequest,
+    AnnotationUpsertRequest,
+    AnnotationVersionResponse,
+    AuditLogResponse,
     CampaignDetailResponse,
+    DatasetRowAnnotationResponse,
     DecideRequest,
     GatePolicyCreate,
     GatePolicyResponse,
@@ -51,6 +65,116 @@ def _get_or_404(db: Session, model: Any, object_id: int, label: str) -> Any:
     if item is None:
         raise HTTPException(status_code=404, detail=f"{label} not found")
     return item
+
+
+def _digest(payload: Any) -> str:
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _audit(
+    db: Session,
+    action: str,
+    resource_type: str,
+    resource_id: Any,
+    payload: Any = None,
+    result_ref: Any = None,
+    idempotency_key: Optional[str] = None,
+) -> None:
+    db.add(
+        AuditLog(
+            actor_type="user",
+            actor_id="platform-user",
+            action=action,
+            resource_type=resource_type,
+            resource_id=str(resource_id) if resource_id is not None else None,
+            input_digest=_digest(payload) if payload is not None else None,
+            result_ref=json.dumps(result_ref, ensure_ascii=False, default=str)[:1000]
+            if result_ref is not None
+            else None,
+            idempotency_key=idempotency_key,
+        )
+    )
+
+
+def _upsert_annotation_rows(
+    db: Session,
+    dataset_id: int,
+    campaign: OptimizationCampaign,
+    iteration: OptimizationIteration,
+    items: List[dict[str, Any]],
+) -> List[DatasetRowAnnotation]:
+    rows: List[DatasetRowAnnotation] = []
+    now = datetime.now(timezone.utc)
+    for value in items:
+        row_id = int(value["row_id"])
+        annotation = (
+            db.query(DatasetRowAnnotation)
+            .filter(
+                DatasetRowAnnotation.campaign_id == campaign.id,
+                DatasetRowAnnotation.iteration_id == iteration.id,
+                DatasetRowAnnotation.dataset_row_id == row_id,
+            )
+            .first()
+        )
+        if annotation is None:
+            annotation = DatasetRowAnnotation(
+                campaign_id=campaign.id,
+                iteration_id=iteration.id,
+                dataset_id=dataset_id,
+                dataset_row_id=row_id,
+            )
+            db.add(annotation)
+        annotation.expected_answer = value.get("expected_answer") or ""
+        annotation.rationale = value.get("rationale") or ""
+        annotation.status = str(value.get("status") or "candidate")
+        annotation.source = str(value.get("source") or "human")
+        annotation.confidence = value.get("confidence")
+        annotation.updated_at = now
+        rows.append(annotation)
+    db.flush()
+    return rows
+
+
+def _sync_annotation_version(
+    db: Session,
+    campaign: OptimizationCampaign,
+    iteration: OptimizationIteration,
+    note: Optional[str] = None,
+) -> AnnotationVersion:
+    all_rows = (
+        db.query(DatasetRowAnnotation)
+        .filter(
+            DatasetRowAnnotation.campaign_id == campaign.id,
+            DatasetRowAnnotation.iteration_id == iteration.id,
+        )
+        .all()
+    )
+    confirmed_ids = [row.id for row in all_rows if row.status == "confirmed"]
+    version = (
+        db.query(AnnotationVersion)
+        .filter(
+            AnnotationVersion.campaign_id == campaign.id,
+            AnnotationVersion.iteration_id == iteration.id,
+        )
+        .first()
+    )
+    if version is None:
+        version = AnnotationVersion(
+            campaign_id=campaign.id,
+            iteration_id=iteration.id,
+            version=f"iter-{iteration.iteration_no}-annotations",
+        )
+        db.add(version)
+    version.annotation_ids = confirmed_ids
+    version.annotation_count = len(confirmed_ids)
+    version.note = note or f"迭代 {iteration.iteration_no} 人工确认标注"
+    db.flush()
+
+    for row in all_rows:
+        row.annotation_version_id = version.id if row.id in confirmed_ids else None
+    db.flush()
+    return version
 
 
 def _endpoint_config(target: EndpointTarget) -> Dict[str, Any]:
@@ -107,6 +231,128 @@ def _build_split_snapshot(dev: EvalTask, holdout: EvalTask | None, db: Session) 
     }
 
 
+def _hash_key(row_id: int, split_key: str) -> str:
+    return hashlib.sha256(f"{row_id}:{split_key}".encode("utf-8")).hexdigest()
+
+
+def _split_dataset_rows(
+    db: Session,
+    dataset_id: int,
+    split_key: str,
+    slice_field: Optional[str],
+) -> Dict[str, List[int]]:
+    """按 dataset_row_id + split_key 哈希切分，并按分片字段分层。"""
+
+    rows = db.query(DatasetRow).filter(DatasetRow.dataset_id == dataset_id).all()
+    if not rows:
+        raise HTTPException(status_code=422, detail="数据集没有可切分的数据行")
+
+    total = len(rows)
+    if total >= 50:
+        ratios = (0.6, 0.2, 0.2)
+    elif total >= 20:
+        ratios = (0.7, 0.0, 0.3)
+    else:
+        ratios = (1.0, 0.0, 0.0)
+
+    groups: Dict[str, List[DatasetRow]] = defaultdict(list)
+    field = str(slice_field or "").strip()
+    for row in rows:
+        data = row.data if isinstance(row.data, dict) else {}
+        value = data.get(field) if field else None
+        group_key = str(value) if value not in (None, "") else "__all__"
+        groups[group_key].append(row)
+
+    result: Dict[str, List[int]] = {"dev": [], "validation": [], "holdout": []}
+    for group_rows in groups.values():
+        ordered = sorted(group_rows, key=lambda item: _hash_key(int(item.id), split_key))
+        count = len(ordered)
+        dev_count = max(1, int(count * ratios[0])) if count else 0
+        validation_count = int(count * ratios[1]) if count else 0
+        holdout_count = count - dev_count - validation_count
+        result["dev"].extend(int(item.id) for item in ordered[:dev_count])
+        result["validation"].extend(
+            int(item.id) for item in ordered[dev_count:dev_count + validation_count]
+        )
+        result["holdout"].extend(
+            int(item.id) for item in ordered[dev_count + validation_count:]
+        )
+
+    # 小样本/分片偏斜时保证总体比例不失真
+    if total >= 20 and not result["holdout"] and result["dev"]:
+        moved = result["dev"].pop()
+        result["holdout"].append(moved)
+    if total >= 50 and not result["validation"] and len(result["dev"]) > 2:
+        moved = result["dev"].pop()
+        result["validation"].append(moved)
+
+    return result
+
+
+def _create_auto_baselines(
+    db: Session,
+    payload: Any,
+    subject: EndpointTarget,
+    initial_version: PromptVersion,
+    split_key: str,
+) -> tuple[Dict[str, int], Dict[str, Any]]:
+    dataset = _get_or_404(db, Dataset, int(payload.dataset_id), "Dataset")
+    scenario = _get_or_404(db, EvalScenario, int(payload.scenario_id), "Scenario")
+    llm_config = _get_or_404(
+        db, LLMConfig, int(payload.baseline_llm_config_id), "Baseline LLM config"
+    )
+    split = _split_dataset_rows(db, dataset.id, split_key, payload.split_field)
+    scenario_snapshot = build_scenario_snapshot(scenario)
+
+    task_ids: Dict[str, int] = {}
+    for split_name in ("dev", "validation", "holdout"):
+        row_ids = split[split_name]
+        if not row_ids:
+            continue
+        task = EvalTask(
+            name=f"[{payload.name}] {split_name} baseline(auto)",
+            dataset_id=dataset.id,
+            row_ids=row_ids,
+            scenario_id=scenario.id,
+            llm_config_id=llm_config.id,
+            status="pending",
+            total_rows=len(row_ids),
+            scenario_snapshot=copy.deepcopy(scenario_snapshot),
+            evaluation_mode="endpoint",
+            endpoint_target_id=subject.id,
+            target_config=copy.deepcopy(_endpoint_config(subject)),
+            response_mapping=copy.deepcopy(subject.response_mapping or {}),
+            result_save_mode="task_only",
+            prompt_injection={
+                "field": PROMPT_INJECTION_FIELD,
+                "prompt_version_id": initial_version.id,
+            },
+        )
+        db.add(task)
+        db.flush()
+        task_ids[split_name] = task.id
+
+    split_snapshot = {
+        "method": "hash_auto_split",
+        "split_key": split_key,
+        "slice_field": str(payload.split_field or "").strip() or None,
+        "sample_count": sum(len(value) for value in split.values()),
+        "dev": {"dataset_id": dataset.id, "eval_task_id": task_ids.get("dev"), "row_ids": split["dev"]},
+        "validation": {
+            "dataset_id": dataset.id,
+            "eval_task_id": task_ids.get("validation"),
+            "row_ids": split["validation"],
+        },
+        "holdout": {
+            "dataset_id": dataset.id,
+            "eval_task_id": task_ids.get("holdout"),
+            "row_ids": split["holdout"],
+        },
+        "frozen_at": datetime.now(timezone.utc).isoformat(),
+    }
+    return task_ids, split_snapshot
+
+
 def _default_policy(db: Session, name: str) -> GatePolicy:
     base_name = f"{name}-默认门禁"
     candidate = base_name
@@ -123,12 +369,8 @@ def _default_policy(db: Session, name: str) -> GatePolicy:
 
 def _campaign_brief(db: Session, campaign: OptimizationCampaign) -> Dict[str, Any]:
     data = OptimizationCampaignBrief.model_validate(campaign).model_dump()
-    iterations = (
-        db.query(OptimizationIteration)
-        .filter(OptimizationIteration.campaign_id == campaign.id)
-        .order_by(OptimizationIteration.iteration_no.desc())
-        .all()
-    )
+    # 关系在 list/detail 中通过 selectinload 预加载，避免逐 campaign 查询 iterations
+    iterations = list(reversed(campaign.iterations))
     data["last_gate_result"] = iterations[0].gate_result_json if iterations else None
     passed_versions = [
         item.candidate_prompt_version_id
@@ -143,39 +385,40 @@ def _campaign_brief(db: Session, campaign: OptimizationCampaign) -> Dict[str, An
     return data
 
 
-def _iteration_brief(db: Session, iteration: OptimizationIteration) -> Dict[str, Any]:
+def _iteration_brief(
+    db: Session,
+    iteration: OptimizationIteration,
+    version_map: Optional[Dict[int, PromptVersion]] = None,
+    task_map: Optional[Dict[int, EvalTask]] = None,
+) -> Dict[str, Any]:
     data = OptimizationIterationBrief.model_validate(iteration).model_dump()
-    base = (
-        db.query(PromptVersion)
-        .filter(PromptVersion.id == iteration.base_prompt_version_id)
-        .first()
-        if iteration.base_prompt_version_id
-        else None
-    )
-    candidate = (
-        db.query(PromptVersion)
-        .filter(PromptVersion.id == iteration.candidate_prompt_version_id)
-        .first()
-        if iteration.candidate_prompt_version_id
-        else None
-    )
+    version_map = version_map or {}
+    task_map = task_map or {}
+
+    def _get_version(version_id: Optional[int]) -> Optional[PromptVersion]:
+        if not version_id:
+            return None
+        if version_id in version_map:
+            return version_map[version_id]
+        return db.query(PromptVersion).filter(PromptVersion.id == version_id).first()
+
+    def _get_task(task_id: Optional[int]) -> Optional[EvalTask]:
+        if not task_id:
+            return None
+        if task_id in task_map:
+            return task_map[task_id]
+        return db.query(EvalTask).filter(EvalTask.id == task_id).first()
+
+    base = _get_version(iteration.base_prompt_version_id)
+    candidate = _get_version(iteration.candidate_prompt_version_id)
     data["base_prompt_content"] = base.content if base else None
     data["candidate_prompt_content"] = candidate.content if candidate else None
 
-    task = (
-        db.query(EvalTask).filter(EvalTask.id == iteration.eval_task_id).first()
-        if iteration.eval_task_id
-        else None
-    )
+    task = _get_task(iteration.eval_task_id)
     data["eval_task_status"] = task.status if task else None
     snapshot = iteration.report_summary_snapshot or {}
-    dev_pass_rate = (snapshot.get("dev") or {}).get("pass_rate")
-    data["eval_task_pass_rate"] = dev_pass_rate
-    holdout_task = (
-        db.query(EvalTask).filter(EvalTask.id == iteration.holdout_eval_task_id).first()
-        if iteration.holdout_eval_task_id
-        else None
-    )
+    data["eval_task_pass_rate"] = (snapshot.get("dev") or {}).get("pass_rate")
+    holdout_task = _get_task(iteration.holdout_eval_task_id)
     data["holdout_task_status"] = holdout_task.status if holdout_task else None
     return data
 
@@ -251,7 +494,12 @@ def create_prompt_version(payload: PromptVersionCreate, db: Session = Depends(ge
 
 @router.get("/campaigns", response_model=List[OptimizationCampaignBrief])
 def list_campaigns(db: Session = Depends(get_db)):
-    campaigns = db.query(OptimizationCampaign).order_by(OptimizationCampaign.created_at.desc()).all()
+    campaigns = (
+        db.query(OptimizationCampaign)
+        .options(selectinload(OptimizationCampaign.iterations))
+        .order_by(OptimizationCampaign.created_at.desc())
+        .all()
+    )
     return [_campaign_brief(db, campaign) for campaign in campaigns]
 
 
@@ -263,13 +511,6 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
             status_code=422,
             detail="被测接口请求模板必须包含 {{__prompt__}} 占位符",
         )
-
-    dev = _get_or_404(db, EvalTask, payload.dev_baseline_eval_id, "Dev baseline")
-    _validate_baseline(dev)
-    holdout = None
-    if payload.holdout_baseline_eval_id is not None:
-        holdout = _get_or_404(db, EvalTask, payload.holdout_baseline_eval_id, "Holdout baseline")
-        _validate_baseline(holdout)
 
     if payload.thinker_llm_config_id is None and payload.thinker_endpoint_id is None:
         raise HTTPException(status_code=422, detail="至少需要配置 Thinker LLM 或 Thinker Endpoint")
@@ -303,7 +544,28 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
     if subject.current_prompt_version_id is None:
         subject.current_prompt_version_id = initial_version.id
 
-    split_snapshot = _build_split_snapshot(dev, holdout, db)
+    auto_baseline_task_ids: Dict[str, int] = {}
+    if payload.dev_baseline_eval_id is None:
+        split_key = payload.split_seed or f"campaign:{payload.name}:{uuid.uuid4().hex}"
+        auto_baseline_task_ids, split_snapshot = _create_auto_baselines(
+            db, payload, subject, initial_version, split_key
+        )
+        dev = _get_or_404(db, EvalTask, auto_baseline_task_ids["dev"], "Dev baseline")
+        holdout = None
+        if auto_baseline_task_ids.get("holdout"):
+            holdout = _get_or_404(
+                db, EvalTask, auto_baseline_task_ids["holdout"], "Holdout baseline"
+            )
+    else:
+        dev = _get_or_404(db, EvalTask, payload.dev_baseline_eval_id, "Dev baseline")
+        _validate_baseline(dev)
+        holdout = None
+        if payload.holdout_baseline_eval_id is not None:
+            holdout = _get_or_404(
+                db, EvalTask, payload.holdout_baseline_eval_id, "Holdout baseline"
+            )
+            _validate_baseline(holdout)
+        split_snapshot = _build_split_snapshot(dev, holdout, db)
     campaign = OptimizationCampaign(
         name=payload.name,
         description=payload.description,
@@ -320,33 +582,53 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
         max_iterations=payload.max_iterations or policy.max_iterations,
         split_snapshot=split_snapshot,
         publish_history=[],
+        subject_config_snapshot=copy.deepcopy(dev.target_config or _endpoint_config(subject)),
     )
     db.add(campaign)
+    _audit(
+        db,
+        "campaign.create",
+        "optimization_campaign",
+        campaign.id,
+        payload.model_dump(),
+        result_ref={"status": campaign.status},
+        idempotency_key=f"campaign:{payload.name}",
+    )
     db.commit()
+    if auto_baseline_task_ids and payload.auto_run_baselines:
+        for task_id in auto_baseline_task_ids.values():
+            _launch_evaluation(task_id)
     db.refresh(campaign)
     return _campaign_brief(db, campaign)
 
 
 @router.get("/campaigns/{campaign_id}", response_model=CampaignDetailResponse)
 def get_campaign(campaign_id: int, db: Session = Depends(get_db)):
-    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
-    policy = _get_or_404(db, GatePolicy, campaign.gate_policy_id, "Gate policy")
-    iterations = (
-        db.query(OptimizationIteration)
-        .filter(OptimizationIteration.campaign_id == campaign.id)
-        .order_by(OptimizationIteration.iteration_no.asc())
-        .all()
+    campaign = (
+        db.query(OptimizationCampaign)
+        .options(selectinload(OptimizationCampaign.iterations))
+        .filter(OptimizationCampaign.id == campaign_id)
+        .first()
     )
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    policy = _get_or_404(db, GatePolicy, campaign.gate_policy_id, "Gate policy")
+    iterations = list(campaign.iterations)
     version_ids = {
         campaign.initial_prompt_version_id,
         campaign.current_prompt_version_id,
         campaign.published_prompt_version_id,
     }
+    task_ids: set[int] = set()
     for iteration in iterations:
         if iteration.base_prompt_version_id:
             version_ids.add(iteration.base_prompt_version_id)
         if iteration.candidate_prompt_version_id:
             version_ids.add(iteration.candidate_prompt_version_id)
+        if iteration.eval_task_id:
+            task_ids.add(iteration.eval_task_id)
+        if iteration.holdout_eval_task_id:
+            task_ids.add(iteration.holdout_eval_task_id)
     version_ids.discard(None)
     versions = (
         db.query(PromptVersion)
@@ -354,11 +636,58 @@ def get_campaign(campaign_id: int, db: Session = Depends(get_db)):
         .order_by(PromptVersion.id.asc())
         .all()
     )
+    version_map = {item.id: item for item in versions}
+    task_map: Dict[int, EvalTask] = {}
+    if task_ids:
+        task_map = {
+            item.id: item
+            for item in db.query(EvalTask).filter(EvalTask.id.in_(task_ids)).all()
+        }
+    annotations = (
+        db.query(DatasetRowAnnotation)
+        .filter(DatasetRowAnnotation.campaign_id == campaign.id)
+        .order_by(DatasetRowAnnotation.dataset_row_id.asc())
+        .all()
+    )
+    annotation_versions = (
+        db.query(AnnotationVersion)
+        .filter(AnnotationVersion.campaign_id == campaign.id)
+        .order_by(AnnotationVersion.created_at.asc())
+        .all()
+    )
+    audit_logs = (
+        db.query(AuditLog)
+        .filter(
+            (AuditLog.resource_type == "optimization_campaign")
+            & (AuditLog.resource_id == str(campaign.id))
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    iteration_ids = {str(item.id) for item in iterations}
+    if iteration_ids:
+        audit_logs.extend(
+            db.query(AuditLog)
+            .filter(
+                (AuditLog.resource_type == "optimization_iteration")
+                & (AuditLog.resource_id.in_(iteration_ids))
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(100)
+            .all()
+        )
+    audit_logs = sorted(audit_logs, key=lambda item: item.created_at or datetime.min, reverse=True)[:100]
     return CampaignDetailResponse(
         campaign=_campaign_brief(db, campaign),
         gate_policy=GatePolicyResponse.model_validate(policy),
         prompt_versions=[PromptVersionBrief.model_validate(item) for item in versions],
-        iterations=[_iteration_brief(db, item) for item in iterations],
+        iterations=[_iteration_brief(db, item, version_map, task_map) for item in iterations],
+        annotations=[DatasetRowAnnotationResponse.model_validate(item) for item in annotations],
+        annotation_versions=[
+            AnnotationVersionResponse.model_validate(item) for item in annotation_versions
+        ],
+        audit_logs=[AuditLogResponse.model_validate(item) for item in audit_logs],
     )
 
 
@@ -377,7 +706,9 @@ def _create_candidate_eval_task(
     if not baseline.scenario_snapshot:
         raise HTTPException(status_code=422, detail="baseline 缺少场景快照，无法创建同口径评测")
     subject = _get_or_404(db, EndpointTarget, campaign.subject_endpoint_id, "Endpoint target")
-    target_config = _endpoint_config(subject)
+    target_config = copy.deepcopy(
+        campaign.subject_config_snapshot or _endpoint_config(subject)
+    )
     if not template_has_placeholder(target_config):
         raise HTTPException(status_code=422, detail="被测接口请求模板缺少 {{__prompt__}}，本轮终止")
 
@@ -402,7 +733,8 @@ def _create_candidate_eval_task(
     )
     db.add(task)
     db.flush()
-    _launch_evaluation(task.id)
+    # 注意：不在 commit 前启动评测线程；由调用方在 commit 后统一 launch，
+    # 避免 SQLite 未提交数据对后台线程不可见导致任务“启动即丢失”。
     return task
 
 
@@ -531,8 +863,20 @@ async def _create_iteration(
         iteration.diagnosis_json = diagnosis
     campaign.current_iteration = iteration.iteration_no
     campaign.status = "EVALUATING"
-    campaign.current_prompt_version_id = candidate_version.id
+    _audit(
+        db,
+        "iteration.create",
+        "optimization_iteration",
+        iteration.id,
+        {"campaign_id": campaign.id, "use_thinker": payload.use_thinker},
+        result_ref={
+            "eval_task_id": task.id,
+            "candidate_prompt_version_id": candidate_version.id,
+        },
+        idempotency_key=f"iteration:{campaign.id}:{iteration.iteration_no}",
+    )
     db.commit()
+    _launch_evaluation(task.id)
     db.refresh(iteration)
     return _iteration_brief(db, iteration)
 
@@ -631,6 +975,14 @@ def refresh_iteration(campaign_id: int, iteration_id: int, db: Session = Depends
             holdout_task = (
                 db.query(EvalTask).filter(EvalTask.id == iteration.holdout_eval_task_id).first()
             )
+        # holdout 评测失败时，在 3 次预算内允许重建，避免迭代永久卡死
+        if (
+            holdout_task is not None
+            and holdout_task.status in {"failed", "cancelled"}
+            and iteration.holdout_attempts < 3
+        ):
+            iteration.holdout_eval_task_id = None
+            holdout_task = None
         if holdout_task is None and iteration.holdout_attempts < 3:
             candidate_version = _get_or_404(
                 db, PromptVersion, iteration.candidate_prompt_version_id, "Candidate prompt"
@@ -659,6 +1011,7 @@ def refresh_iteration(campaign_id: int, iteration_id: int, db: Session = Depends
             iteration.gate_result_json = gate
             iteration.status = "EVAL_RUNNING"
             db.commit()
+            _launch_evaluation(holdout_task.id)
             return _iteration_brief(db, iteration)
 
         if holdout_task is not None:
@@ -685,7 +1038,7 @@ def refresh_iteration(campaign_id: int, iteration_id: int, db: Session = Depends
 
     iteration.gate_result_json = gate
     iteration.status = "GATE_PASSED" if gate["passed"] else "GATE_FAILED"
-    campaign.status = "GATE_CHECKING"
+    campaign.status = "GATE_CHECKING" if gate["passed"] else "REJECTED"
     db.commit()
     return _iteration_brief(db, iteration)
 
@@ -712,6 +1065,9 @@ def _publish_iteration(
         db, PromptVersion, iteration.candidate_prompt_version_id, "Candidate prompt"
     )
     target = _get_or_404(db, EndpointTarget, campaign.subject_endpoint_id, "Endpoint target")
+    if iteration.decision == "publish" and target.current_prompt_version_id == version.id:
+        # 幂等发布：重复调用不再追加历史/审计
+        return
     previous_id = target.current_prompt_version_id
     version.status = "published"
     target.current_prompt_version_id = version.id
@@ -732,6 +1088,18 @@ def _publish_iteration(
         }
     )
     campaign.publish_history = history
+    _audit(
+        db,
+        "prompt.publish",
+        "prompt_version",
+        version.id,
+        {"iteration_id": iteration.id, "reason": iteration.decision_reason},
+        result_ref={
+            "endpoint_target_id": target.id,
+            "published_prompt_version_id": version.id,
+        },
+        idempotency_key=f"publish:{iteration.id}:{version.id}",
+    )
 
 
 @router.post(
@@ -765,10 +1133,21 @@ def decide_iteration(
     iteration.decision_reason = payload.reason or f"按门禁结果判定: {decision}"
     if decision == "accept":
         campaign.status = "ACCEPTED"
+        if iteration.candidate_prompt_version_id:
+            campaign.current_prompt_version_id = iteration.candidate_prompt_version_id
         if gate.get("auto_publish_allowed"):
             _publish_iteration(db, campaign, iteration, "auto_publish")
     else:
         campaign.status = "REJECTED"
+    _audit(
+        db,
+        "iteration.decide",
+        "optimization_iteration",
+        iteration.id,
+        {"action": payload.action, "reason": payload.reason},
+        result_ref={"decision": decision, "campaign_status": campaign.status},
+        idempotency_key=f"decide:{iteration.id}:{decision}",
+    )
     db.commit()
     return _iteration_brief(db, iteration)
 
@@ -849,6 +1228,18 @@ def rollback_campaign(
         }
     )
     campaign.publish_history = history
+    _audit(
+        db,
+        "prompt.rollback",
+        "prompt_version",
+        version.id,
+        {"reason": payload.reason, "campaign_id": campaign.id},
+        result_ref={
+            "endpoint_target_id": target.id,
+            "current_prompt_version_id": version.id,
+        },
+        idempotency_key=f"rollback:{campaign.id}:{version.id}:{len(history)}",
+    )
     db.commit()
     return _campaign_brief(db, campaign)
 
@@ -861,7 +1252,7 @@ def confirm_annotations(
 ):
     iteration = _get_iteration(campaign_id, payload.iteration_id, db)
     candidates = iteration.annotation_candidates_json or []
-    requested = set(payload.annotation_ids)
+    requested = set(payload.row_ids or [])
     available = {int(item.get("row_id")) for item in candidates if item.get("row_id") is not None}
     missing = sorted(requested - available)
     if missing:
@@ -874,6 +1265,99 @@ def confirm_annotations(
         raise HTTPException(status_code=422, detail="不能确认非 dev 数据集行的标注")
 
     confirmed = [item for item in candidates if int(item.get("row_id")) in requested]
+    for item in confirmed:
+        item["status"] = "confirmed"
+        item.setdefault("source", "model")
     iteration.confirmed_annotations_json = confirmed
+    _upsert_annotation_rows(db, dev_baseline.dataset_id, campaign, iteration, confirmed)
+    version = _sync_annotation_version(db, campaign, iteration)
+    _audit(
+        db,
+        "annotation.confirm",
+        "optimization_iteration",
+        iteration.id,
+        {"row_ids": payload.row_ids or []},
+        result_ref={"annotation_version_id": version.id, "confirmed_count": len(confirmed)},
+        idempotency_key=f"annotation-confirm:{iteration.id}:{_digest(payload.row_ids or [])}",
+    )
     db.commit()
-    return {"iteration_id": iteration.id, "confirmed_count": len(confirmed), "items": confirmed}
+    return {
+        "iteration_id": iteration.id,
+        "confirmed_count": len(confirmed),
+        "annotation_version_id": version.id,
+        "items": confirmed,
+    }
+
+
+@router.post("/campaigns/{campaign_id}/annotations")
+def save_annotations(
+    campaign_id: int,
+    payload: AnnotationUpsertRequest,
+    db: Session = Depends(get_db),
+):
+    """逐条保存标注工作台结果；不回写原始数据集行。"""
+
+    iteration = _get_iteration(campaign_id, payload.iteration_id, db)
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+    dev_baseline = _get_or_404(db, EvalTask, campaign.dev_baseline_eval_id, "Dev baseline")
+    dev_row_ids = set(_task_row_ids(db, dev_baseline))
+
+    invalid_rows = sorted({item.row_id for item in payload.items} - dev_row_ids)
+    if invalid_rows:
+        raise HTTPException(status_code=422, detail=f"不能标注非 dev 数据集行: {invalid_rows}")
+
+    def _upsert(items: list[dict[str, Any]], value: dict[str, Any]) -> list[dict[str, Any]]:
+        row_id = value["row_id"]
+        remaining = [item for item in items if int(item.get("row_id")) != row_id]
+        remaining.append(value)
+        return sorted(remaining, key=lambda item: int(item.get("row_id") or 0))
+
+    candidates = [dict(item) for item in iteration.annotation_candidates_json or []]
+    confirmed = [dict(item) for item in iteration.confirmed_annotations_json or []]
+    now = datetime.now(timezone.utc).isoformat()
+
+    for item in payload.items:
+        value = item.model_dump()
+        value["updated_at"] = now
+        candidates = _upsert(candidates, value)
+        if value["status"] == "confirmed":
+            confirmed = _upsert(confirmed, value)
+        else:
+            confirmed = [entry for entry in confirmed if int(entry.get("row_id")) != item.row_id]
+
+    iteration.annotation_candidates_json = candidates
+    iteration.confirmed_annotations_json = confirmed
+    _upsert_annotation_rows(
+        db,
+        dev_baseline.dataset_id,
+        campaign,
+        iteration,
+        [item.model_dump() for item in payload.items],
+    )
+    version = _sync_annotation_version(
+        db,
+        campaign,
+        iteration,
+        note=f"迭代 {iteration.iteration_no} 标注工作台保存",
+    )
+    _audit(
+        db,
+        "annotation.save",
+        "optimization_iteration",
+        iteration.id,
+        {"items": [item.row_id for item in payload.items]},
+        result_ref={
+            "annotation_version_id": version.id,
+            "confirmed_count": len(confirmed),
+        },
+        idempotency_key=f"annotation-save:{iteration.id}:{_digest(payload.model_dump())}",
+    )
+    db.commit()
+    return {
+        "iteration_id": iteration.id,
+        "saved_count": len(payload.items),
+        "candidate_count": len(candidates),
+        "confirmed_count": len(confirmed),
+        "annotation_version_id": version.id,
+        "items": candidates,
+    }

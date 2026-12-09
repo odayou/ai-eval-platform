@@ -9,6 +9,9 @@ from app.models.optimization import (
     GatePolicy,
     OptimizationCampaign,
     OptimizationIteration,
+    AnnotationVersion,
+    DatasetRowAnnotation,
+    AuditLog,
 )
 from app.models.rag_dataset_job import (
     RagDatasetJob,
@@ -33,6 +36,9 @@ __all__ = [
     "GatePolicy",
     "OptimizationCampaign",
     "OptimizationIteration",
+    "AnnotationVersion",
+    "DatasetRowAnnotation",
+    "AuditLog",
     "RagDatasetJob",
     "RagDatasetDocument",
     "RagDatasetChunk",

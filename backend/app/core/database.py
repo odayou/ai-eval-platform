@@ -183,6 +183,16 @@ def ensure_runtime_schema() -> None:
                     text("UPDATE endpoint_targets SET verify_ssl = 1 WHERE verify_ssl IS NULL")
                 )
 
+    if "optimization_campaigns" in table_names:
+        campaign_columns = {
+            column["name"] for column in inspector.get_columns("optimization_campaigns")
+        }
+        if "subject_config_snapshot" not in campaign_columns:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE optimization_campaigns ADD COLUMN subject_config_snapshot JSON")
+                )
+
     if "scenario_metrics" in table_names:
         scenario_metric_columns = {column["name"] for column in inspector.get_columns("scenario_metrics")}
         if "prompt_override" not in scenario_metric_columns:

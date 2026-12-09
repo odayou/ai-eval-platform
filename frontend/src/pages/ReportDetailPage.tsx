@@ -185,6 +185,7 @@ const ReportDetailPage: React.FC = () => {
   const [baselineEvalId, setBaselineEvalId] = useState<number | undefined>(undefined);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareData, setCompareData] = useState<ReportCompareResponse | null>(null);
+  const [optimizationCampaignId, setOptimizationCampaignId] = useState<number | null>(null);
   const [manualReview, setManualReview] = useState({
     manual_status: undefined as string | undefined,
     manual_score: undefined as number | undefined,
@@ -204,6 +205,15 @@ const ReportDetailPage: React.FC = () => {
       setRows(data.items || []); setRowsTotal(data.total || 0);
     } catch { message.error('加载明细失败'); } finally { setRowsLoading(false); }
   }, [evalId, page, pageSize, statusFilter]);
+
+  useEffect(() => {
+    api.listOptimizationCampaigns()
+      .then((campaigns) => {
+        const campaign = (campaigns || []).find((item: any) => item.dev_baseline_eval_id === evalId);
+        setOptimizationCampaignId(campaign?.id ?? null);
+      })
+      .catch(() => setOptimizationCampaignId(null));
+  }, [evalId]);
 
   const handleExportDetail = async (format: 'csv' | 'json') => {
     setExporting(true);
@@ -1004,6 +1014,14 @@ const ReportDetailPage: React.FC = () => {
         <Space style={{ marginBottom: 16 }}>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/evaluations')}>返回评测列表</Button>
           <Title level={4} style={{ margin: 0 }}>评测报告</Title>
+          {optimizationCampaignId && (
+            <Button
+              type="primary"
+              onClick={() => navigate(`/optimizations/${optimizationCampaignId}?tab=annotations`)}
+            >
+              打开标注工作台
+            </Button>
+          )}
         </Space>
 
         <Tabs defaultActiveKey="overview" items={[

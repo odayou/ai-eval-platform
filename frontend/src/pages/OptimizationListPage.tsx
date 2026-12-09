@@ -34,26 +34,33 @@ const statusColor: Record<string, string> = {
 const OptimizationListPage: React.FC = () => {
   const navigate = useNavigate();
   const [form] = Form.useForm();
+  const creationMode = Form.useWatch('creation_mode', form) || 'manual';
   const [campaigns, setCampaigns] = useState<OptimizationCampaign[]>([]);
   const [reports, setReports] = useState<any[]>([]);
   const [endpoints, setEndpoints] = useState<any[]>([]);
   const [llmConfigs, setLlmConfigs] = useState<any[]>([]);
   const [policies, setPolicies] = useState<any[]>([]);
+  const [datasets, setDatasets] = useState<any[]>([]);
+  const [scenarios, setScenarios] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const loadResources = useCallback(async () => {
-    const [reportData, endpointData, llmData, policyData] = await Promise.all([
+    const [reportData, endpointData, llmData, policyData, datasetData, scenarioData] = await Promise.all([
       api.listReports({ page: 1, page_size: 100 }),
       api.listEndpointTargets(),
       api.listLLMConfigs(),
       api.listGatePolicies(),
+      api.listDatasets(),
+      api.listScenarios(),
     ]);
     setReports(Array.isArray(reportData) ? reportData : reportData.items || []);
     setEndpoints(Array.isArray(endpointData) ? endpointData : []);
     setLlmConfigs(Array.isArray(llmData) ? llmData : []);
     setPolicies(Array.isArray(policyData) ? policyData : []);
+    setDatasets(Array.isArray(datasetData) ? datasetData : datasetData.items || []);
+    setScenarios(Array.isArray(scenarioData) ? scenarioData : scenarioData.items || []);
   }, []);
 
   const loadCampaigns = useCallback(async () => {
@@ -80,21 +87,48 @@ const OptimizationListPage: React.FC = () => {
     } catch {
       return;
     }
+    if (creationMode === 'manual' && !values.dev_baseline_eval_id) {
+      message.error('请选择 dev baseline 报告');
+      return;
+    }
+    if (creationMode === 'auto') {
+      const missing = ['dataset_id', 'scenario_id', 'baseline_llm_config_id'].filter(
+        (key) => !values[key],
+      );
+      if (missing.length) {
+        message.error(`自动切分模式缺少字段: ${missing.join(', ')}`);
+        return;
+      }
+    }
     setSubmitting(true);
     try {
-      const created = await api.createOptimizationCampaign({
+      const payload: any = {
         name: values.name,
         description: values.description,
         subject_endpoint_id: values.subject_endpoint_id,
-        dev_baseline_eval_id: values.dev_baseline_eval_id,
-        holdout_baseline_eval_id: values.holdout_baseline_eval_id || null,
         thinker_llm_config_id: values.thinker_llm_config_id || null,
         thinker_endpoint_id: values.thinker_endpoint_id || null,
         gate_policy_id: values.gate_policy_id || null,
         initial_prompt_name: values.initial_prompt_name,
         initial_prompt_content: values.initial_prompt_content,
         max_iterations: values.max_iterations || null,
-      });
+      };
+      if (creationMode === 'auto') {
+        Object.assign(payload, {
+          dataset_id: values.dataset_id,
+          scenario_id: values.scenario_id,
+          baseline_llm_config_id: values.baseline_llm_config_id,
+          split_field: values.split_field || null,
+          split_seed: values.split_seed || null,
+          auto_run_baselines: values.auto_run_baselines !== false,
+        });
+      } else {
+        Object.assign(payload, {
+          dev_baseline_eval_id: values.dev_baseline_eval_id,
+          holdout_baseline_eval_id: values.holdout_baseline_eval_id || null,
+        });
+      }
+      const created = await api.createOptimizationCampaign(payload);
       message.success('优化任务已创建');
       setModalOpen(false);
       form.resetFields();
@@ -228,32 +262,87 @@ const OptimizationListPage: React.FC = () => {
               ))}
             </Select>
           </Form.Item>
-          <Form.Item
-            name="dev_baseline_eval_id"
-            label="Dev baseline 报告（用于失败分析）"
-            rules={[{ required: true, message: '请选择 dev baseline' }]}
-          >
-            <Select placeholder="选择已完成的 dev 评测报告" showSearch optionFilterProp="children">
-              {reports
-                .filter((item) => item.status === 'completed' && item.evaluation_mode === 'endpoint')
-                .map((item) => (
-                  <Option key={item.eval_id} value={item.eval_id}>
-                    {reportLabel(item)}
-                  </Option>
-                ))}
+          <Form.Item name="creation_mode" label="Baseline 来源" initialValue="manual">
+            <Select>
+              <Option value="manual">手动选择已有 baseline 报告</Option>
+              <Option value="auto">自动切分数据集并创建 baseline</Option>
             </Select>
           </Form.Item>
-          <Form.Item name="holdout_baseline_eval_id" label="Holdout baseline 报告（最终验收，可选）">
-            <Select allowClear placeholder="选择 holdout 评测报告" showSearch optionFilterProp="children">
-              {reports
-                .filter((item) => item.status === 'completed' && item.evaluation_mode === 'endpoint')
-                .map((item) => (
-                  <Option key={item.eval_id} value={item.eval_id}>
-                    {reportLabel(item)}
-                  </Option>
-                ))}
-            </Select>
-          </Form.Item>
+
+          {creationMode === 'manual' && (
+            <>
+              <Form.Item name="dev_baseline_eval_id" label="Dev baseline 报告（用于失败分析）">
+                <Select placeholder="选择已完成的 dev 评测报告" showSearch optionFilterProp="children">
+                  {reports
+                    .filter((item) => item.status === 'completed' && item.evaluation_mode === 'endpoint')
+                    .map((item) => (
+                      <Option key={item.eval_id} value={item.eval_id}>
+                        {reportLabel(item)}
+                      </Option>
+                    ))}
+                </Select>
+              </Form.Item>
+              <Form.Item name="holdout_baseline_eval_id" label="Holdout baseline 报告（最终验收，可选）">
+                <Select allowClear placeholder="选择 holdout 评测报告" showSearch optionFilterProp="children">
+                  {reports
+                    .filter((item) => item.status === 'completed' && item.evaluation_mode === 'endpoint')
+                    .map((item) => (
+                      <Option key={item.eval_id} value={item.eval_id}>
+                        {reportLabel(item)}
+                      </Option>
+                    ))}
+                </Select>
+              </Form.Item>
+            </>
+          )}
+
+          {creationMode === 'auto' && (
+            <>
+              <Form.Item name="dataset_id" label="数据集">
+                <Select placeholder="选择要自动切分的数据集">
+                  {datasets.map((item) => (
+                    <Option key={item.id} value={item.id}>
+                      {item.name}
+                    </Option>
+                  ))}
+                </Select>
+              </Form.Item>
+              <Form.Item name="scenario_id" label="评测场景">
+                <Select placeholder="选择 baseline 使用的场景">
+                  {scenarios.map((item) => (
+                    <Option key={item.id} value={item.id}>
+                      {item.name}
+                    </Option>
+                  ))}
+                </Select>
+              </Form.Item>
+              <Form.Item name="baseline_llm_config_id" label="Baseline Judge LLM">
+                <Select placeholder="选择 baseline 评测使用的 Judge 模型">
+                  {llmConfigs.map((item) => (
+                    <Option key={item.id} value={item.id}>
+                      {item.name} · {item.model_name}
+                    </Option>
+                  ))}
+                </Select>
+              </Form.Item>
+              <Form.Item
+                name="split_field"
+                label="分层字段（可选）"
+                extra="例如 demandType；平台会按该字段分层后再按 hash 切分。"
+              >
+                <Input placeholder="demandType" />
+              </Form.Item>
+              <Form.Item name="split_seed" label="切分种子（可选）">
+                <Input placeholder="留空则自动生成并冻结" />
+              </Form.Item>
+              <Form.Item name="auto_run_baselines" label="自动启动 baseline 评测" initialValue={true}>
+                <Select>
+                  <Option value={true}>是</Option>
+                  <Option value={false}>否</Option>
+                </Select>
+              </Form.Item>
+            </>
+          )}
           <Form.Item name="thinker_llm_config_id" label="Thinker LLM 配置（默认）">
             <Select allowClear placeholder="选择外部 OpenAI 兼容模型">
               {llmConfigs.map((item) => (

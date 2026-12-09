@@ -402,11 +402,54 @@ export interface OptimizationIteration {
   holdout_task_status?: string | null;
 }
 
+export interface DatasetRowAnnotation {
+  id: number;
+  campaign_id: number;
+  iteration_id?: number | null;
+  dataset_id: number;
+  dataset_row_id: number;
+  annotation_version_id?: number | null;
+  expected_answer?: string | null;
+  rationale?: string | null;
+  status: string;
+  source: string;
+  confidence?: number | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface AnnotationVersion {
+  id: number;
+  campaign_id: number;
+  iteration_id?: number | null;
+  version: string;
+  annotation_ids: number[];
+  annotation_count: number;
+  note?: string | null;
+  created_at: string;
+}
+
+export interface AuditLog {
+  id: number;
+  actor_type: string;
+  actor_id?: string | null;
+  action: string;
+  resource_type: string;
+  resource_id?: string | null;
+  input_digest?: string | null;
+  result_ref?: string | null;
+  idempotency_key?: string | null;
+  created_at: string;
+}
+
 export interface CampaignDetail {
   campaign: OptimizationCampaign;
   gate_policy: GatePolicy;
   prompt_versions: PromptVersion[];
   iterations: OptimizationIteration[];
+  annotations: DatasetRowAnnotation[];
+  annotation_versions: AnnotationVersion[];
+  audit_logs: AuditLog[];
 }
 
 export interface OptimizationIteratePayload {

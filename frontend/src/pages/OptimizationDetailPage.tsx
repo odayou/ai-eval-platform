@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Button,
   Descriptions,
   Form,
   Input,
+  InputNumber,
   Modal,
   Select,
   Space,
@@ -17,8 +18,10 @@ import {
 import {
   ArrowLeftOutlined,
   CheckCircleOutlined,
+  EditOutlined,
   ReloadOutlined,
   RollbackOutlined,
+  SaveOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 
@@ -57,11 +60,30 @@ const GateCell: React.FC<{ gate?: Record<string, any> | null }> = ({ gate }) => 
   );
 };
 
+const textOf = (value: any): string => {
+  if (value === null || value === undefined || value === '') return '-';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+};
+
+const annotationStatusColor: Record<string, string> = {
+  pending: 'default',
+  candidate: 'blue',
+  confirmed: 'success',
+  rejected: 'error',
+};
+
 const OptimizationDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const campaignId = Number(id);
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [form] = Form.useForm();
+  const [annotationForm] = Form.useForm();
   const [detail, setDetail] = useState<CampaignDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedIteration, setSelectedIteration] = useState<OptimizationIteration | null>(null);
@@ -69,6 +91,14 @@ const OptimizationDetailPage: React.FC = () => {
   const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
   const [rollbackVersionId, setRollbackVersionId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [activeTab, setActiveTab] = useState(searchParams.get('tab') || 'overview');
+  const [annotationRows, setAnnotationRows] = useState<any[]>([]);
+  const [annotationLoading, setAnnotationLoading] = useState(false);
+  const [annotationPage, setAnnotationPage] = useState(1);
+  const [annotationPageSize, setAnnotationPageSize] = useState(10);
+  const [annotationTotal, setAnnotationTotal] = useState(0);
+  const [annotationStatusFilter, setAnnotationStatusFilter] = useState<'all' | 'pending' | 'confirmed' | 'rejected'>('all');
+  const [annotationModalRow, setAnnotationModalRow] = useState<any | null>(null);
 
   const loadDetail = useCallback(async () => {
     if (!campaignId) return;
@@ -118,6 +148,111 @@ const OptimizationDetailPage: React.FC = () => {
     } finally {
       setBusy(false);
     }
+  };
+
+  const loadAnnotationRows = async () => {
+    if (!detail || !selectedIteration) {
+      setAnnotationRows([]);
+      return;
+    }
+    setAnnotationLoading(true);
+    try {
+      const data = await api.getReportRows(
+        detail.campaign.dev_baseline_eval_id,
+        annotationPage,
+        annotationPageSize,
+      );
+      setAnnotationTotal(data.total || 0);
+      const candidates = selectedIteration.annotation_candidates_json || [];
+      const confirmed = selectedIteration.confirmed_annotations_json || [];
+      const persisted = detail.annotations || [];
+      const byRow = (items: any[], rowId: number) =>
+        items.find((item: any) => Number(item.row_id) === Number(rowId));
+      const persistedByRow = (rowId: number) =>
+        persisted.find((item: any) => Number(item.dataset_row_id) === Number(rowId));
+
+      const merged = (data.items || []).map((row: any) => {
+        const snapshot = row.input_snapshot || {};
+        const trace = row.endpoint_trace || {};
+        const extracted = trace.extracted_fields || {};
+        const persistedItem = persistedByRow(row.dataset_row_id);
+        const jsonCandidate = byRow(candidates, row.dataset_row_id) || {};
+        const candidate = persistedItem || jsonCandidate;
+        const confirmedItem = byRow(confirmed, row.dataset_row_id);
+        const status = confirmedItem?.status || persistedItem?.status || candidate.status || (candidate.row_id ? 'candidate' : 'pending');
+        return {
+          ...row,
+          input_text: textOf(snapshot.user_input ?? snapshot.question ?? snapshot.input),
+          response_text: textOf(extracted.response ?? snapshot.response),
+          reference_text: textOf(snapshot.reference ?? snapshot.expected_answer),
+          annotation: {
+            row_id: row.dataset_row_id,
+            expected_answer: persistedItem?.expected_answer ?? candidate.expected_answer ?? snapshot.reference ?? '',
+            rationale: persistedItem?.rationale ?? candidate.rationale ?? '',
+            status,
+            source: persistedItem?.source || candidate.source || (candidate.row_id ? 'model' : 'human'),
+            confidence: persistedItem?.confidence ?? candidate.confidence ?? null,
+            thinker_expected_answer: jsonCandidate.expected_answer ?? '',
+            thinker_rationale: jsonCandidate.rationale ?? '',
+          },
+        };
+      });
+
+      const filtered = annotationStatusFilter === 'all'
+        ? merged
+        : merged.filter((row: any) => row.annotation.status === annotationStatusFilter);
+      setAnnotationRows(filtered);
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || '加载标注明细失败');
+    } finally {
+      setAnnotationLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'annotations') {
+      loadAnnotationRows();
+    }
+  }, [detail, selectedIteration, activeTab, annotationStatusFilter, annotationPage, annotationPageSize]);
+
+  const saveAnnotationItems = async (items: any[], successText: string) => {
+    if (!selectedIteration || !items.length) return;
+    await runAction(
+      () => api.saveOptimizationAnnotations(campaignId, {
+        iteration_id: selectedIteration.id,
+        items,
+      }),
+      successText,
+    );
+  };
+
+  const openAnnotationModal = (row: any) => {
+    setAnnotationModalRow(row);
+    annotationForm.setFieldsValue({
+      expected_answer: row.annotation.expected_answer || '',
+      rationale: row.annotation.rationale || '',
+      status: row.annotation.status === 'pending' ? 'candidate' : row.annotation.status || 'candidate',
+      confidence: row.annotation.confidence ?? undefined,
+    });
+  };
+
+  const submitAnnotationModal = async () => {
+    if (!annotationModalRow) return;
+    let values: any;
+    try {
+      values = await annotationForm.validateFields();
+    } catch {
+      return;
+    }
+    const item = {
+      ...annotationModalRow.annotation,
+      ...values,
+      confidence: values.confidence ?? null,
+      source: 'human',
+    };
+    await saveAnnotationItems([item], '标注已保存');
+    setAnnotationModalRow(null);
+    annotationForm.resetFields();
   };
 
   const handleThinkerIterate = () =>
@@ -285,7 +420,7 @@ const OptimizationDetailPage: React.FC = () => {
                 () =>
                   api.confirmOptimizationAnnotations(campaignId, {
                     iteration_id: iteration.id,
-                    annotation_ids: (iteration.annotation_candidates_json || []).map(
+                    row_ids: (iteration.annotation_candidates_json || []).map(
                       (item: any) => item.row_id,
                     ),
                   }),
@@ -346,6 +481,227 @@ const OptimizationDetailPage: React.FC = () => {
             {JSON.stringify(iteration.hypothesis_json || {}, null, 2)}
           </pre>
         </div>
+      </Space>
+    );
+  };
+
+  const renderAnnotationWorkbench = () => {
+    if (!selectedIteration) {
+      return <Text type="secondary">请先执行一轮迭代，再在这里人工标注。</Text>;
+    }
+
+    const adoptThinker = async () => {
+      const items = annotationRows
+        .filter((row: any) => row.annotation.thinker_expected_answer)
+        .map((row: any) => ({
+          ...row.annotation,
+          expected_answer: row.annotation.thinker_expected_answer,
+          rationale: row.annotation.thinker_rationale,
+          status: 'confirmed',
+          source: 'model',
+          confidence: row.annotation.confidence ?? 0.8,
+        }));
+      await saveAnnotationItems(items, `已采纳 ${items.length} 条 Thinker 建议`);
+    };
+
+    const confirmVisible = async () => {
+      const items = annotationRows
+        .filter((row: any) => row.annotation.expected_answer)
+        .map((row: any) => ({
+          ...row.annotation,
+          status: 'confirmed',
+          source: 'human',
+        }));
+      await saveAnnotationItems(items, `已确认 ${items.length} 条标注`);
+    };
+
+    const rejectVisible = async () => {
+      const items = annotationRows.map((row: any) => ({
+        ...row.annotation,
+        status: 'rejected',
+        source: 'human',
+      }));
+      await saveAnnotationItems(items, `已驳回 ${items.length} 条标注`);
+    };
+
+    const saveVisible = async () => {
+      const items = annotationRows.map((row: any) => ({
+        ...row.annotation,
+        source: 'human',
+      }));
+      await saveAnnotationItems(items, `已保存 ${items.length} 条标注`);
+    };
+
+    const columns = [
+      {
+        title: '行',
+        key: 'row',
+        width: 110,
+        render: (_: unknown, row: any) => (
+          <Space direction="vertical" size={0}>
+            <Text strong>#{row.dataset_row_id}</Text>
+            <Text type="secondary">序号 {row.row_index}</Text>
+          </Space>
+        ),
+      },
+      {
+        title: '输入',
+        key: 'input',
+        width: 220,
+        render: (_: unknown, row: any) => (
+          <div style={{ maxHeight: 90, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{row.input_text}</div>
+        ),
+      },
+      {
+        title: '模型输出',
+        key: 'response',
+        width: 220,
+        render: (_: unknown, row: any) => (
+          <div style={{ maxHeight: 90, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{row.response_text}</div>
+        ),
+      },
+      {
+        title: '参考',
+        key: 'reference',
+        width: 180,
+        render: (_: unknown, row: any) => (
+          <div style={{ maxHeight: 90, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{row.reference_text}</div>
+        ),
+      },
+      {
+        title: '评测结果',
+        key: 'result',
+        width: 100,
+        render: (_: unknown, row: any) => {
+          if (row.error) return <Tag color="error">错误</Tag>;
+          return row.is_pass ? <Tag color="success">通过</Tag> : <Tag color="error">失败</Tag>;
+        },
+      },
+      {
+        title: 'Thinker 建议',
+        key: 'thinker',
+        width: 220,
+        render: (_: unknown, row: any) => (
+          <Space direction="vertical" size={0}>
+            <Text type="secondary">答案：{row.annotation.thinker_expected_answer || '-'}</Text>
+            <Text type="secondary">依据：{row.annotation.thinker_rationale || '-'}</Text>
+          </Space>
+        ),
+      },
+      {
+        title: '人工标注',
+        key: 'human',
+        width: 220,
+        render: (_: unknown, row: any) => (
+          <Space direction="vertical" size={0}>
+            <Text>答案：{row.annotation.expected_answer || '-'}</Text>
+            <Text type="secondary">依据：{row.annotation.rationale || '-'}</Text>
+          </Space>
+        ),
+      },
+      {
+        title: '状态',
+        key: 'status',
+        width: 100,
+        render: (_: unknown, row: any) => (
+          <Tag color={annotationStatusColor[row.annotation.status] || 'default'}>
+            {row.annotation.status}
+          </Tag>
+        ),
+      },
+      {
+        title: '操作',
+        key: 'actions',
+        width: 180,
+        render: (_: unknown, row: any) => (
+          <Space size={0} direction="vertical">
+            <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openAnnotationModal(row)}>
+              编辑
+            </Button>
+            <Button
+              type="link"
+              size="small"
+              disabled={!row.annotation.thinker_expected_answer}
+              onClick={() => saveAnnotationItems([{
+                ...row.annotation,
+                expected_answer: row.annotation.thinker_expected_answer,
+                rationale: row.annotation.thinker_rationale,
+                status: 'confirmed',
+                source: 'model',
+              }], '已采纳该条建议')}
+            >
+              采纳建议
+            </Button>
+          </Space>
+        ),
+      },
+    ];
+
+    return (
+      <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Text type="secondary">
+          只展示本任务 dev baseline 的明细；holdout 失败明细与答案不会进入这里，也不会进入 Thinker。
+        </Text>
+        <Space wrap>
+          <Select
+            style={{ width: 180 }}
+            value={annotationStatusFilter}
+            onChange={(value) => {
+              setAnnotationStatusFilter(value);
+              setAnnotationPage(1);
+            }}
+            options={[
+              { label: '全部状态', value: 'all' },
+              { label: '未标注', value: 'pending' },
+              { label: '候选', value: 'candidate' },
+              { label: '已确认', value: 'confirmed' },
+              { label: '已驳回', value: 'rejected' },
+            ]}
+          />
+          <Button icon={<CheckCircleOutlined />} onClick={adoptThinker} disabled={busy}>
+            采纳本页 Thinker 建议
+          </Button>
+          <Button type="primary" icon={<SaveOutlined />} onClick={saveVisible} disabled={busy}>
+            保存本页标注
+          </Button>
+          <Button onClick={confirmVisible} disabled={busy}>
+            确认本页标注
+          </Button>
+          <Button danger onClick={rejectVisible} disabled={busy}>
+            驳回本页标注
+          </Button>
+        </Space>
+        {detail.annotation_versions.length > 0 && (
+          <div>
+            <Text strong>标注版本：</Text>{' '}
+            <Space wrap size={[6, 6]}>
+              {detail.annotation_versions.map((version) => (
+                <Tag key={version.id} color="blue">
+                  {version.version} · {version.annotation_count} 条
+                </Tag>
+              ))}
+            </Space>
+          </div>
+        )}
+        <Table
+          rowKey="dataset_row_id"
+          size="small"
+          columns={columns}
+          dataSource={annotationRows}
+          loading={annotationLoading}
+          pagination={{
+            current: annotationPage,
+            pageSize: annotationPageSize,
+            total: annotationTotal,
+            showSizeChanger: true,
+            showTotal: (total) => `共 ${total} 条`,
+            onChange: (page, pageSize) => {
+              setAnnotationPage(page);
+              setAnnotationPageSize(pageSize);
+            },
+          }}
+          scroll={{ x: 1500 }}
+        />
       </Space>
     );
   };
@@ -425,14 +781,19 @@ const OptimizationDetailPage: React.FC = () => {
       ),
     },
     {
+      key: 'annotations',
+      label: '标注工作台',
+      children: renderAnnotationWorkbench(),
+    },
+    {
       key: 'diff',
       label: '提示词对比',
       children: (
         <div style={{ display: 'flex', gap: 16 }}>
           <div style={{ flex: 1 }}>
-            <Text strong>基线 / 当前提示词</Text>
+            <Text strong>本轮基线提示词</Text>
             <pre style={{ background: '#fafafa', padding: 12, minHeight: 320, overflow: 'auto' }}>
-              {currentVersion?.content || ''}
+              {selectedIteration?.base_prompt_content || currentVersion?.content || ''}
             </pre>
           </div>
           <div style={{ flex: 1 }}>
@@ -469,6 +830,44 @@ const OptimizationDetailPage: React.FC = () => {
         />
       ),
     },
+    {
+      key: 'audit',
+      label: '审计记录',
+      children: (
+        <Table
+          rowKey="id"
+          size="small"
+          pagination={{ pageSize: 20, showSizeChanger: true }}
+          dataSource={detail.audit_logs}
+          columns={[
+            {
+              title: '时间',
+              dataIndex: 'created_at',
+              key: 'created_at',
+              render: (value: string) => (value ? new Date(value).toLocaleString() : '-'),
+            },
+            { title: '动作', dataIndex: 'action', key: 'action' },
+            {
+              title: '资源',
+              key: 'resource',
+              render: (_: unknown, row: any) => `${row.resource_type} #${row.resource_id || '-'}`,
+            },
+            { title: '输入摘要', dataIndex: 'input_digest', key: 'input_digest' },
+            {
+              title: '结果',
+              dataIndex: 'result_ref',
+              key: 'result_ref',
+              render: (value: string | null) => (
+                <div style={{ maxWidth: 420, maxHeight: 80, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+                  {value || '-'}
+                </div>
+              ),
+            },
+          ]}
+          locale={{ emptyText: '暂无审计记录' }}
+        />
+      ),
+    },
   ];
 
   return (
@@ -484,7 +883,14 @@ const OptimizationDetailPage: React.FC = () => {
           <Paragraph type="secondary">{campaign.description || '暂无描述'}</Paragraph>
         </div>
 
-        <Tabs items={tabItems} />
+        <Tabs
+          activeKey={activeTab}
+          onChange={(key) => {
+            setActiveTab(key);
+            setSearchParams({ tab: key });
+          }}
+          items={tabItems}
+        />
       </Space>
 
       <Modal
@@ -518,6 +924,49 @@ const OptimizationDetailPage: React.FC = () => {
           </Form.Item>
           <Form.Item name="annotation_candidates_json" label="标注建议（JSON 数组，可选）">
             <TextArea rows={4} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`标注数据行 #${annotationModalRow?.dataset_row_id ?? '-'}`}
+        open={!!annotationModalRow}
+        onCancel={() => setAnnotationModalRow(null)}
+        onOk={submitAnnotationModal}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={busy}
+        width={720}
+        destroyOnClose
+      >
+        <Form form={annotationForm} layout="vertical" preserve={false}>
+          <Form.Item label="输入">
+            <div style={{ whiteSpace: 'pre-wrap', maxHeight: 120, overflow: 'auto', background: '#fafafa', padding: 8 }}>
+              {annotationModalRow?.input_text || '-'}
+            </div>
+          </Form.Item>
+          <Form.Item label="模型输出">
+            <div style={{ whiteSpace: 'pre-wrap', maxHeight: 120, overflow: 'auto', background: '#fafafa', padding: 8 }}>
+              {annotationModalRow?.response_text || '-'}
+            </div>
+          </Form.Item>
+          <Form.Item name="expected_answer" label="正确答案" rules={[{ required: true, message: '请填写正确答案' }]}>
+            <TextArea rows={4} placeholder="这题正确答案应该是什么" />
+          </Form.Item>
+          <Form.Item name="rationale" label="判断依据" rules={[{ required: true, message: '请填写判断依据' }]}>
+            <TextArea rows={4} placeholder="为什么这个答案是正确的" />
+          </Form.Item>
+          <Form.Item name="status" label="状态">
+            <Select
+              options={[
+                { label: '候选', value: 'candidate' },
+                { label: '已确认', value: 'confirmed' },
+                { label: '已驳回', value: 'rejected' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item name="confidence" label="置信度（0 ~ 1）">
+            <InputNumber min={0} max={1} step={0.05} style={{ width: '100%' }} />
           </Form.Item>
         </Form>
       </Modal>

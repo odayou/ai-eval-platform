@@ -1,4 +1,15 @@
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -79,6 +90,8 @@ class OptimizationCampaign(Base):
     current_iteration = Column(Integer, default=0, nullable=False)
     split_snapshot = Column(JSON, nullable=True)
     publish_history = Column(JSON, nullable=True)
+    # 冻结被测接口配置快照，保证候选评测与 baseline 同口径
+    subject_config_snapshot = Column(JSON, nullable=True)
     created_by = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=func.now())
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
@@ -100,6 +113,9 @@ class OptimizationIteration(Base):
     """每轮迭代的工件、评测、门禁和发布决策。"""
 
     __tablename__ = "optimization_iterations"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "iteration_no", name="uq_iteration_campaign_no"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     campaign_id = Column(Integer, ForeignKey("optimization_campaigns.id"), nullable=False)
@@ -126,3 +142,63 @@ class OptimizationIteration(Base):
     eval_task = relationship("EvalTask", foreign_keys=[eval_task_id])
     holdout_eval_task = relationship("EvalTask", foreign_keys=[holdout_eval_task_id])
     candidate_prompt_version = relationship("PromptVersion", foreign_keys=[candidate_prompt_version_id])
+
+
+class AnnotationVersion(Base):
+    """一批已确认标注形成的版本快照。"""
+
+    __tablename__ = "annotation_versions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    campaign_id = Column(Integer, ForeignKey("optimization_campaigns.id"), nullable=False)
+    iteration_id = Column(Integer, ForeignKey("optimization_iterations.id"), nullable=True)
+    version = Column(String(100), nullable=False)
+    annotation_ids = Column(JSON, nullable=True)
+    annotation_count = Column(Integer, default=0, nullable=False)
+    note = Column(Text, nullable=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=func.now())
+
+
+class DatasetRowAnnotation(Base):
+    """数据行标注层：不覆盖原始 DatasetRow.data。"""
+
+    __tablename__ = "dataset_row_annotations"
+    __table_args__ = (
+        UniqueConstraint(
+            "campaign_id", "iteration_id", "dataset_row_id",
+            name="uq_annotation_campaign_iteration_row",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    campaign_id = Column(Integer, ForeignKey("optimization_campaigns.id"), nullable=False)
+    iteration_id = Column(Integer, ForeignKey("optimization_iterations.id"), nullable=True)
+    dataset_id = Column(Integer, ForeignKey("datasets.id"), nullable=False)
+    dataset_row_id = Column(Integer, ForeignKey("dataset_rows.id"), nullable=False)
+    annotation_version_id = Column(Integer, ForeignKey("annotation_versions.id"), nullable=True)
+    expected_answer = Column(Text, nullable=True)
+    rationale = Column(Text, nullable=True)
+    status = Column(String(50), default="candidate", nullable=False)
+    source = Column(String(50), default="human", nullable=False)
+    confidence = Column(Float, nullable=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=func.now())
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+
+class AuditLog(Base):
+    """平台关键动作审计日志。"""
+
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    actor_type = Column(String(50), default="user", nullable=False)
+    actor_id = Column(String(100), nullable=True)
+    action = Column(String(100), nullable=False)
+    resource_type = Column(String(100), nullable=False)
+    resource_id = Column(String(100), nullable=True)
+    input_digest = Column(Text, nullable=True)
+    result_ref = Column(Text, nullable=True)
+    idempotency_key = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=func.now())

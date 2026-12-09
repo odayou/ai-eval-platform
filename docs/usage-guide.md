@@ -10,6 +10,8 @@
 
 实际评分由平台原生实现：LLM 类指标通过你配置的 OpenAI-compatible 评判模型和本项目自己的 Judge Prompt 输出分数与理由；HitRate@K、MRR、工具正确性、参数正确性、步骤效率等确定性指标由后端代码直接计算。
 
+> 提示词自优化闭环的概念、玩法流程与标注方案见 [提示词自优化闭环使用指南](prompt-optimization-usage-guide.md)。
+
 ---
 
 ## 零、启动与验证

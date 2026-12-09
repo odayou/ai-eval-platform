@@ -211,6 +211,8 @@ export const decideOptimizationIteration = (campaignId: number, iterationId: num
   api.post(`/optimization/campaigns/${campaignId}/iterations/${iterationId}/decide`, data).then(r => r.data);
 export const confirmOptimizationAnnotations = (campaignId: number, data: any) =>
   api.post(`/optimization/campaigns/${campaignId}/annotations/confirm`, data).then(r => r.data);
+export const saveOptimizationAnnotations = (campaignId: number, data: any) =>
+  api.post(`/optimization/campaigns/${campaignId}/annotations`, data).then(r => r.data);
 export const publishOptimizationCampaign = (id: number, data: any = {}) =>
   api.post(`/optimization/campaigns/${id}/publish`, data).then(r => r.data);
 export const rollbackOptimizationCampaign = (id: number, data: any = {}) =>
