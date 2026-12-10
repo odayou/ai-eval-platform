@@ -91,10 +91,16 @@ def evaluate_gate(
     current_task: Any,
     baseline_task: Any,
     policy: Any,
+    validation_current: Any = None,
+    validation_baseline: Any = None,
     holdout_current: Any = None,
     holdout_baseline: Any = None,
 ) -> Dict[str, Any]:
-    """比较 dev 候选与 dev baseline，并在最终阶段校验 holdout 不回归。"""
+    """比较 dev 候选与 dev baseline，可选校验 validation 与 holdout 不回归。
+
+    validation 是 dev 与 holdout 之间的独立复核层：dev 通过后先跑，防止
+    dev 过拟合直接进最终验收；holdout 仍是最终放行关卡。
+    """
 
     current_rows = _load_rows(db, current_task)
     baseline_rows = _load_rows(db, baseline_task)
@@ -201,6 +207,32 @@ def evaluate_gate(
             )
         )
 
+    validation_result: Dict[str, Any] = {"applied": False, "passed": None}
+    if validation_current is not None and validation_baseline is not None:
+        validation_rows = _load_rows(db, validation_current)
+        validation_baseline_rows = _load_rows(db, validation_baseline)
+        validation_stats = compute_report_stats(validation_current, validation_rows)
+        validation_baseline_stats = compute_report_stats(validation_baseline, validation_baseline_rows)
+        validation_delta = round(
+            validation_stats["pass_rate"] - validation_baseline_stats["pass_rate"], 4
+        )
+        validation_pass = validation_delta >= -policy.validation_pass_rate_tolerance
+        validation_result = {
+            "applied": True,
+            "passed": validation_pass,
+            "current": validation_stats,
+            "baseline": validation_baseline_stats,
+            "pass_rate_delta": validation_delta,
+        }
+        checks.append(
+            _check(
+                "validation_no_regression",
+                validation_pass,
+                f"validation 通过率变化 {validation_delta:.4f}，允许下降不超过 "
+                f"{policy.validation_pass_rate_tolerance}",
+            )
+        )
+
     holdout_result: Dict[str, Any] = {"applied": False, "passed": None}
     if holdout_current is not None and holdout_baseline is not None:
         holdout_rows = _load_rows(db, holdout_current)
@@ -230,10 +262,13 @@ def evaluate_gate(
         checks.append(_check("holdout_no_regression", False, "缺少 holdout baseline 或候选评测"))
 
     passed = all(check["passed"] for check in checks)
+    # 设计硬约束：样本量 < 20 时禁止自动发布，即使GatePolicy把 min_sample_size 调低。
+    auto_publish_sample_size_floor = 20
     return {
         "passed": passed,
         "checks": checks,
         "dev": {"current": current, "baseline": baseline, "pass_rate_delta": delta},
+        "validation": validation_result,
         "holdout": holdout_result,
         "slice_regressions": slice_regressions,
         "sample_size_sufficient": current["total_count"] >= policy.min_sample_size,
@@ -241,5 +276,7 @@ def evaluate_gate(
             passed
             and policy.auto_publish
             and current["total_count"] >= policy.min_sample_size
+            and current["total_count"] >= auto_publish_sample_size_floor
         ),
+        "auto_publish_sample_size_floor": auto_publish_sample_size_floor,
     }

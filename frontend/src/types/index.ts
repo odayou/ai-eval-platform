@@ -337,6 +337,7 @@ export interface GatePolicy {
   min_slice_sample_size: number;
   max_slice_regression: number;
   holdout_pass_rate_tolerance: number;
+  validation_pass_rate_tolerance: number;
   max_latency_ratio: number;
   max_latency_ms?: number | null;
   max_cost?: number | null;
@@ -366,6 +367,10 @@ export interface OptimizationCampaign {
   gate_policy_id: number;
   max_iterations: number;
   current_iteration: number;
+  auto_loop_enabled?: boolean;
+  thinker_call_count?: number;
+  thinker_token_count?: number;
+  thinker_token_budget?: number;
   split_snapshot?: Record<string, any> | null;
   publish_history?: Array<Record<string, any>> | null;
   created_at: string;
@@ -387,10 +392,13 @@ export interface OptimizationIteration {
   base_prompt_version_id?: number | null;
   candidate_prompt_version_id?: number | null;
   eval_task_id?: number | null;
+  validation_eval_task_id?: number | null;
+  validation_attempts: number;
   holdout_eval_task_id?: number | null;
   holdout_attempts: number;
   report_summary_snapshot?: Record<string, any> | null;
   gate_result_json?: Record<string, any> | null;
+  reflection_json?: Record<string, any> | null;
   decision?: string | null;
   decision_reason?: string | null;
   created_at: string;
@@ -399,6 +407,7 @@ export interface OptimizationIteration {
   candidate_prompt_content?: string | null;
   eval_task_status?: string | null;
   eval_task_pass_rate?: number | null;
+  validation_task_status?: string | null;
   holdout_task_status?: string | null;
 }
 

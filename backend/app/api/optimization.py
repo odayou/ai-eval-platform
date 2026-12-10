@@ -14,10 +14,13 @@ from sqlalchemy.orm import Session, selectinload
 from app.api.evaluation import _launch_evaluation
 from app.core.database import get_db
 from app.core.optimization_gate import compute_report_stats, evaluate_gate
+from app.core.optimization_orchestrator import is_running, start_auto_loop
+from app.core.prompt_extraction import PromptExtractionError, extract_prompt_from_config
 from app.core.prompt_injection import PROMPT_INJECTION_FIELD, template_has_placeholder
 from app.core.scenario_snapshot import build_scenario_snapshot
 from app.core.thinker import (
     PromptPatchArtifact,
+    ThinkerBudgetExceeded,
     apply_prompt_patch,
     build_thinker_payload,
     think_with_retry,
@@ -51,6 +54,8 @@ from app.schemas.optimization import (
     OptimizationCampaignBrief,
     OptimizationCampaignCreate,
     OptimizationIterationBrief,
+    PromptPreviewRequest,
+    PromptPreviewResponse,
     PromptVersionBrief,
     PromptVersionCreate,
     PublishRequest,
@@ -208,6 +213,99 @@ def _validate_baseline(task: EvalTask) -> None:
         raise HTTPException(status_code=422, detail="baseline 必须是接口实时评测")
 
 
+def _resolve_initial_prompt(
+    db: Session,
+    payload: Any,
+    config_source: Dict[str, Any],
+    dev: Optional[EvalTask],
+) -> tuple[PromptVersion, Dict[str, Any], str]:
+    """解析初始提示词与注入版配置。
+
+    优先级：显式版本 > 显式正文 > baseline 已注入版本 > 从模板抽取。
+    返回 (初始版本, 注入版配置, 来源标记)。
+    """
+    try:
+        extraction = extract_prompt_from_config(config_source, payload.prompt_field_path)
+    except PromptExtractionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    injected_config = extraction["injected_config"]
+    extracted_text = extraction["prompt_text"]
+
+    if payload.initial_prompt_version_id is not None:
+        version = _get_or_404(
+            db, PromptVersion, payload.initial_prompt_version_id, "Prompt version"
+        )
+        if extracted_text and extracted_text.strip() != (version.content or "").strip():
+            raise HTTPException(
+                status_code=422,
+                detail="所选提示词版本与 baseline 中写死的提示词不一致，会造成门禁口径错配；"
+                "请改用自动切分模式，或选择与 baseline 一致的提示词版本",
+            )
+        if dev is not None and dev.prompt_injection:
+            baseline_version_id = int(dev.prompt_injection.get("prompt_version_id") or 0)
+            if baseline_version_id and baseline_version_id != version.id:
+                raise HTTPException(
+                    status_code=422,
+                    detail="所选提示词版本与 baseline 实际注入的版本不一致，会造成门禁口径错配",
+                )
+        return version, injected_config, "explicit_version"
+
+    if (payload.initial_prompt_content or "").strip():
+        content = payload.initial_prompt_content.strip()
+        if extracted_text and extracted_text.strip() != content:
+            raise HTTPException(
+                status_code=422,
+                detail="填写的初始提示词与 baseline 中写死的提示词不一致，会造成门禁口径错配；"
+                "请改用自动切分模式，或填写与 baseline 一致的提示词",
+            )
+        version = PromptVersion(
+            name=(payload.initial_prompt_name or "").strip()
+            or f"{payload.name}-初始提示词",
+            content=content,
+            status="draft",
+            change_summary="优化任务初始提示词",
+        )
+        db.add(version)
+        db.flush()
+        return version, injected_config, "explicit_content"
+
+    if extracted_text:
+        version = PromptVersion(
+            name=(payload.initial_prompt_name or "").strip()
+            or f"{payload.name}-自动抽取提示词",
+            content=extracted_text,
+            status="draft",
+            change_summary=f"从被测接口模板字段 {extraction['field_path']} 自动抽取",
+        )
+        db.add(version)
+        db.flush()
+        return version, injected_config, f"extracted:{extraction['field_path']}"
+
+    if dev is not None and dev.prompt_injection:
+        version_id = int(dev.prompt_injection.get("prompt_version_id") or 0)
+        version = _get_or_404(db, PromptVersion, version_id, "Baseline prompt version")
+        return version, injected_config, "baseline_injection"
+
+    raise HTTPException(
+        status_code=422,
+        detail="未能自动识别初始提示词：被测接口模板既无 {{__prompt__}} 占位符，"
+        "也未找到可抽取的 system 提示词；请填写初始提示词正文或指定 prompt_field_path",
+    )
+
+
+def _get_validation_baseline(
+    db: Session, campaign: OptimizationCampaign
+) -> Optional[EvalTask]:
+    """自动切分模式的 validation baseline；手动模式没有则返回 None。"""
+    snapshot = campaign.split_snapshot or {}
+    validation = snapshot.get("validation") or {}
+    task_id = validation.get("eval_task_id")
+    if not task_id:
+        return None
+    return db.query(EvalTask).filter(EvalTask.id == int(task_id)).first()
+
+
 def _build_split_snapshot(dev: EvalTask, holdout: EvalTask | None, db: Session) -> Dict[str, Any]:
     dev_ids = _task_row_ids(db, dev)
     holdout_ids = _task_row_ids(db, holdout) if holdout is not None else []
@@ -295,6 +393,7 @@ def _create_auto_baselines(
     subject: EndpointTarget,
     initial_version: PromptVersion,
     split_key: str,
+    target_config: Dict[str, Any] | None = None,
 ) -> tuple[Dict[str, int], Dict[str, Any]]:
     dataset = _get_or_404(db, Dataset, int(payload.dataset_id), "Dataset")
     scenario = _get_or_404(db, EvalScenario, int(payload.scenario_id), "Scenario")
@@ -303,6 +402,7 @@ def _create_auto_baselines(
     )
     split = _split_dataset_rows(db, dataset.id, split_key, payload.split_field)
     scenario_snapshot = build_scenario_snapshot(scenario)
+    subject_config = copy.deepcopy(target_config or _endpoint_config(subject))
 
     task_ids: Dict[str, int] = {}
     for split_name in ("dev", "validation", "holdout"):
@@ -320,7 +420,7 @@ def _create_auto_baselines(
             scenario_snapshot=copy.deepcopy(scenario_snapshot),
             evaluation_mode="endpoint",
             endpoint_target_id=subject.id,
-            target_config=copy.deepcopy(_endpoint_config(subject)),
+            target_config=copy.deepcopy(subject_config),
             response_mapping=copy.deepcopy(subject.response_mapping or {}),
             result_save_mode="task_only",
             prompt_injection={
@@ -418,6 +518,8 @@ def _iteration_brief(
     data["eval_task_status"] = task.status if task else None
     snapshot = iteration.report_summary_snapshot or {}
     data["eval_task_pass_rate"] = (snapshot.get("dev") or {}).get("pass_rate")
+    validation_task = _get_task(iteration.validation_eval_task_id)
+    data["validation_task_status"] = validation_task.status if validation_task else None
     holdout_task = _get_task(iteration.holdout_eval_task_id)
     data["holdout_task_status"] = holdout_task.status if holdout_task else None
     return data
@@ -503,14 +605,41 @@ def list_campaigns(db: Session = Depends(get_db)):
     return [_campaign_brief(db, campaign) for campaign in campaigns]
 
 
+@router.post("/prompt-preview", response_model=PromptPreviewResponse)
+def preview_prompt(payload: PromptPreviewRequest, db: Session = Depends(get_db)):
+    """预览将被抽取的提示词与注入版模板，不写库。"""
+    subject = _get_or_404(db, EndpointTarget, payload.subject_endpoint_id, "Endpoint target")
+    dev: Optional[EvalTask] = None
+    if payload.dev_baseline_eval_id is not None:
+        dev = _get_or_404(db, EvalTask, payload.dev_baseline_eval_id, "Dev baseline")
+    config_source = copy.deepcopy(
+        (dev.target_config if dev is not None else None) or _endpoint_config(subject)
+    )
+    try:
+        extraction = extract_prompt_from_config(config_source, payload.prompt_field_path)
+    except PromptExtractionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    version_id: Optional[int] = None
+    if extraction["prompt_text"] is None and dev is not None and dev.prompt_injection:
+        version_id = int(dev.prompt_injection.get("prompt_version_id") or 0) or None
+
+    template = str(
+        (extraction["injected_config"] or {}).get("request_body_template") or ""
+    )
+    return PromptPreviewResponse(
+        prompt_text=extraction["prompt_text"],
+        field_path=extraction["field_path"],
+        source=extraction["source"],
+        prompt_version_id=version_id,
+        injected_request_body_template=template,
+        already_injected=extraction["prompt_text"] is None,
+    )
+
+
 @router.post("/campaigns", response_model=OptimizationCampaignBrief, status_code=201)
 def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(get_db)):
     subject = _get_or_404(db, EndpointTarget, payload.subject_endpoint_id, "Endpoint target")
-    if not template_has_placeholder(_endpoint_config(subject)):
-        raise HTTPException(
-            status_code=422,
-            detail="被测接口请求模板必须包含 {{__prompt__}} 占位符",
-        )
 
     if payload.thinker_llm_config_id is None and payload.thinker_endpoint_id is None:
         raise HTTPException(status_code=422, detail="至少需要配置 Thinker LLM 或 Thinker Endpoint")
@@ -524,19 +653,24 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
     else:
         policy = _default_policy(db, payload.name)
 
-    if payload.initial_prompt_version_id is not None:
-        initial_version = _get_or_404(
-            db, PromptVersion, payload.initial_prompt_version_id, "Prompt version"
-        )
-    else:
-        initial_version = PromptVersion(
-            name=payload.initial_prompt_name or f"{payload.name}-初始提示词",
-            content=payload.initial_prompt_content or "",
-            status="draft",
-            change_summary="优化任务初始提示词",
-        )
-        db.add(initial_version)
-        db.flush()
+    # 手动模式先取 baseline，用它的冻结配置作为提示词抽取来源
+    dev: Optional[EvalTask] = None
+    holdout: Optional[EvalTask] = None
+    if payload.dev_baseline_eval_id is not None:
+        dev = _get_or_404(db, EvalTask, payload.dev_baseline_eval_id, "Dev baseline")
+        _validate_baseline(dev)
+        if payload.holdout_baseline_eval_id is not None:
+            holdout = _get_or_404(
+                db, EvalTask, payload.holdout_baseline_eval_id, "Holdout baseline"
+            )
+            _validate_baseline(holdout)
+
+    config_source = copy.deepcopy(
+        (dev.target_config if dev is not None else None) or _endpoint_config(subject)
+    )
+    initial_version, injected_config, prompt_source = _resolve_initial_prompt(
+        db, payload, config_source, dev
+    )
 
     # 前置条件：被测接口当前配置必须指向一个已发布的 PromptVersion，才能回滚
     if initial_version.status == "draft":
@@ -545,27 +679,25 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
         subject.current_prompt_version_id = initial_version.id
 
     auto_baseline_task_ids: Dict[str, int] = {}
-    if payload.dev_baseline_eval_id is None:
+    if dev is None:
         split_key = payload.split_seed or f"campaign:{payload.name}:{uuid.uuid4().hex}"
         auto_baseline_task_ids, split_snapshot = _create_auto_baselines(
-            db, payload, subject, initial_version, split_key
+            db, payload, subject, initial_version, split_key, injected_config
         )
         dev = _get_or_404(db, EvalTask, auto_baseline_task_ids["dev"], "Dev baseline")
-        holdout = None
         if auto_baseline_task_ids.get("holdout"):
             holdout = _get_or_404(
                 db, EvalTask, auto_baseline_task_ids["holdout"], "Holdout baseline"
             )
     else:
-        dev = _get_or_404(db, EvalTask, payload.dev_baseline_eval_id, "Dev baseline")
-        _validate_baseline(dev)
-        holdout = None
-        if payload.holdout_baseline_eval_id is not None:
-            holdout = _get_or_404(
-                db, EvalTask, payload.holdout_baseline_eval_id, "Holdout baseline"
-            )
-            _validate_baseline(holdout)
         split_snapshot = _build_split_snapshot(dev, holdout, db)
+
+    if not template_has_placeholder(injected_config):
+        raise HTTPException(
+            status_code=422,
+            detail="注入版接口配置缺少 {{__prompt__}}，无法创建迭代评测",
+        )
+
     campaign = OptimizationCampaign(
         name=payload.name,
         description=payload.description,
@@ -580,9 +712,10 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
         current_prompt_version_id=initial_version.id,
         gate_policy_id=policy.id,
         max_iterations=payload.max_iterations or policy.max_iterations,
+        thinker_token_budget=payload.thinker_token_budget,
         split_snapshot=split_snapshot,
         publish_history=[],
-        subject_config_snapshot=copy.deepcopy(dev.target_config or _endpoint_config(subject)),
+        subject_config_snapshot=copy.deepcopy(injected_config),
     )
     db.add(campaign)
     _audit(
@@ -590,8 +723,8 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
         "campaign.create",
         "optimization_campaign",
         campaign.id,
-        payload.model_dump(),
-        result_ref={"status": campaign.status},
+        {**payload.model_dump(), "prompt_source": prompt_source},
+        result_ref={"status": campaign.status, "prompt_source": prompt_source},
         idempotency_key=f"campaign:{payload.name}",
     )
     db.commit()
@@ -756,6 +889,25 @@ async def _create_iteration(
     )
     if active:
         raise HTTPException(status_code=409, detail="当前已有评测中的迭代，请等待完成")
+    # accept 会推进 campaign.current_prompt_version_id，但生产指针要等 publish 才推进。
+    # 未发布就开下一轮会让基线口径和被测提示词脱节，先堵住。
+    pending_publish = (
+        db.query(OptimizationIteration)
+        .filter(
+            OptimizationIteration.campaign_id == campaign.id,
+            OptimizationIteration.decision == "accept",
+        )
+        .first()
+    )
+    if (
+        pending_publish is not None
+        and campaign.published_prompt_version_id
+        != pending_publish.candidate_prompt_version_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="已有接受但未发布的迭代，请先发布或回滚后再开下一轮",
+        )
 
     base_version = (
         db.query(PromptVersion)
@@ -766,6 +918,9 @@ async def _create_iteration(
         )
     )
     dev_baseline = _get_or_404(db, EvalTask, campaign.dev_baseline_eval_id, "Dev baseline")
+    # 自动切分模式下 baseline 是异步启动的；未完成时 Thinker 拿不到失败样本，
+    # 候选评测也会对着空 baseline 计算 delta，必须拦截。
+    _validate_baseline(dev_baseline)
     dev_row_ids = set(_task_row_ids(db, dev_baseline))
     policy = _get_or_404(db, GatePolicy, campaign.gate_policy_id, "Gate policy")
     previous = (
@@ -790,14 +945,20 @@ async def _create_iteration(
             policy.max_thinker_rows,
             policy.max_context_chars,
         )
-        output, thinker_raw = await think_with_retry(
-            db,
-            campaign,
-            thinker_payload,
-            base_version.content,
-            dev_row_ids,
-            policy.max_thinker_calls_per_iteration,
-        )
+        try:
+            output, thinker_raw = await think_with_retry(
+                db,
+                campaign,
+                thinker_payload,
+                base_version.content,
+                dev_row_ids,
+                policy.max_thinker_calls_per_iteration,
+            )
+        except ThinkerBudgetExceeded as exc:
+            campaign.status = "BUDGET_EXHAUSTED"
+            campaign.auto_loop_enabled = False
+            db.commit()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         diagnosis = output.diagnosis.model_dump()
         hypothesis = output.hypothesis.model_dump()
         annotations = [item.model_dump() for item in output.annotation_candidates]
@@ -963,11 +1124,176 @@ def refresh_iteration(campaign_id: int, iteration_id: int, db: Session = Depends
     }
     gate = evaluate_gate(db, task, dev_baseline, policy)
 
+    # validation 是自动切分模式独有的复核层：baseline 已建但未跑完时继续等待，
+    # 不能拿空 baseline 判定，也不能让后台循环误判为失败。
+    validation_baseline = _get_validation_baseline(db, campaign)
+    validation_current = None
+    if validation_baseline is not None and validation_baseline.status != "completed":
+        iteration.gate_result_json = {
+            **gate,
+            "passed": False,
+            "validation": {"applied": False, "passed": None, "status": validation_baseline.status},
+            "checks": gate["checks"]
+            + [
+                {
+                    "name": "validation_evaluation",
+                    "passed": False,
+                    "detail": f"validation baseline 评测进行中，状态 {validation_baseline.status}",
+                }
+            ],
+        }
+        iteration.status = "EVAL_RUNNING"
+        db.commit()
+        return _iteration_brief(db, iteration)
+
+    if validation_baseline is not None:
+        _validate_baseline(validation_baseline)
+
+    if gate["passed"] and validation_baseline is not None:
+        validation_task = None
+        if iteration.validation_eval_task_id:
+            validation_task = (
+                db.query(EvalTask)
+                .filter(EvalTask.id == iteration.validation_eval_task_id)
+                .first()
+            )
+        if (
+            validation_task is not None
+            and validation_task.status in {"failed", "cancelled"}
+            and iteration.validation_attempts < 3
+        ):
+            iteration.validation_eval_task_id = None
+            validation_task = None
+        if validation_task is None and iteration.validation_attempts < 3:
+            candidate_version = _get_or_404(
+                db, PromptVersion, iteration.candidate_prompt_version_id, "Candidate prompt"
+            )
+            validation_ids = _task_row_ids(db, validation_baseline)
+            validation_task = _create_candidate_eval_task(
+                db,
+                campaign,
+                iteration,
+                candidate_version,
+                validation_baseline,
+                validation_ids,
+                "validation",
+            )
+            iteration.validation_eval_task_id = validation_task.id
+            iteration.validation_attempts += 1
+            gate["passed"] = False
+            gate["validation"] = {"applied": False, "passed": None, "status": "running"}
+            gate["checks"].append(
+                {
+                    "name": "validation_evaluation",
+                    "passed": False,
+                    "detail": "dev 门禁通过，validation 独立复核评测已启动",
+                }
+            )
+            iteration.gate_result_json = gate
+            iteration.status = "EVAL_RUNNING"
+            # validation 会额外调用被测接口/Judge LLM，属于真实成本；
+            # 记录审计并受每轮 3 次重建上限 + campaign 迭代上限双重约束。
+            _audit(
+                db,
+                "iteration.validation_launch",
+                "optimization_iteration",
+                iteration.id,
+                {
+                    "campaign_id": campaign.id,
+                    "validation_task_id": validation_task.id,
+                    "attempt": iteration.validation_attempts,
+                    "row_count": len(validation_ids),
+                },
+                result_ref=f"validation 复核评测启动（第 {iteration.validation_attempts} 次）",
+                idempotency_key=(
+                    f"validation:{iteration.id}:{iteration.validation_attempts}"
+                ),
+            )
+            db.commit()
+            _launch_evaluation(validation_task.id)
+            return _iteration_brief(db, iteration)
+
+        if validation_task is not None:
+            if validation_task.status not in {"completed", "failed", "cancelled"}:
+                iteration.gate_result_json = {
+                    **gate,
+                    "passed": False,
+                    "validation": {
+                        "applied": False,
+                        "passed": None,
+                        "status": validation_task.status,
+                    },
+                    "checks": gate["checks"]
+                    + [
+                        {
+                            "name": "validation_evaluation",
+                            "passed": False,
+                            "detail": f"validation 评测进行中，状态 {validation_task.status}",
+                        }
+                    ],
+                }
+                iteration.status = "EVAL_RUNNING"
+                db.commit()
+                return _iteration_brief(db, iteration)
+            if validation_task.status == "completed":
+                validation_current = validation_task
+                gate = evaluate_gate(
+                    db,
+                    task,
+                    dev_baseline,
+                    policy,
+                    validation_current=validation_current,
+                    validation_baseline=validation_baseline,
+                )
+                validation_stats = compute_report_stats(
+                    validation_task, _load_rows(db, validation_task)
+                )
+                iteration.report_summary_snapshot["validation"] = validation_stats
+            else:
+                gate["passed"] = False
+                gate["checks"].append(
+                    {
+                        "name": "validation_evaluation",
+                        "passed": False,
+                        "detail": f"validation 评测状态 {validation_task.status}",
+                    }
+                )
+    elif gate["passed"]:
+        gate["validation"] = {
+            "applied": False,
+            "passed": None,
+            "reason": "no_validation_baseline",
+        }
+
     holdout_baseline = None
     if campaign.holdout_baseline_eval_id is not None:
         holdout_baseline = _get_or_404(
             db, EvalTask, campaign.holdout_baseline_eval_id, "Holdout baseline"
         )
+        # 自动切分模式下 holdout baseline 异步启动：未跑完时继续等待，
+        # 不能拿空 baseline 判定，也不能让后台循环把它当成迭代失败。
+        if holdout_baseline.status not in {"completed", "failed", "cancelled"}:
+            iteration.gate_result_json = {
+                **gate,
+                "passed": False,
+                "holdout": {
+                    "applied": False,
+                    "passed": None,
+                    "status": holdout_baseline.status,
+                },
+                "checks": gate["checks"]
+                + [
+                    {
+                        "name": "holdout_evaluation",
+                        "passed": False,
+                        "detail": f"holdout baseline 评测进行中，状态 {holdout_baseline.status}",
+                    }
+                ],
+            }
+            iteration.status = "EVAL_RUNNING"
+            db.commit()
+            return _iteration_brief(db, iteration)
+        _validate_baseline(holdout_baseline)
 
     if gate["passed"] and holdout_baseline is not None:
         holdout_task = None
@@ -1015,12 +1341,36 @@ def refresh_iteration(campaign_id: int, iteration_id: int, db: Session = Depends
             return _iteration_brief(db, iteration)
 
         if holdout_task is not None:
+            if holdout_task.status not in {"completed", "failed", "cancelled"}:
+                # holdout 仍在运行时不能判定失败：门禁此时还没有最终结果。
+                iteration.gate_result_json = {
+                    **gate,
+                    "passed": False,
+                    "holdout": {
+                        "applied": False,
+                        "passed": None,
+                        "status": holdout_task.status,
+                    },
+                    "checks": gate["checks"]
+                    + [
+                        {
+                            "name": "holdout_evaluation",
+                            "passed": False,
+                            "detail": f"holdout 评测进行中，状态 {holdout_task.status}",
+                        }
+                    ],
+                }
+                iteration.status = "EVAL_RUNNING"
+                db.commit()
+                return _iteration_brief(db, iteration)
             if holdout_task.status == "completed":
                 gate = evaluate_gate(
                     db,
                     task,
                     dev_baseline,
                     policy,
+                    validation_current=validation_current,
+                    validation_baseline=validation_baseline,
                     holdout_current=holdout_task,
                     holdout_baseline=holdout_baseline,
                 )
@@ -1074,6 +1424,7 @@ def _publish_iteration(
     campaign.published_prompt_version_id = version.id
     campaign.current_prompt_version_id = version.id
     campaign.status = "PUBLISHED"
+    campaign.auto_loop_enabled = False
     iteration.decision = "publish"
     iteration.decision_reason = reason or "门禁通过后发布"
     history = list(campaign.publish_history or [])
@@ -1131,6 +1482,20 @@ def decide_iteration(
     campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
     iteration.decision = decision
     iteration.decision_reason = payload.reason or f"按门禁结果判定: {decision}"
+    # 反思是内部工件，自动生成、零额外模型调用；下一轮 Thinker 直接复用。
+    failed_checks = [
+        item.get("name")
+        for item in (gate.get("checks") or [])
+        if isinstance(item, dict) and not item.get("passed")
+    ]
+    iteration.reflection_json = {
+        "iteration_no": iteration.iteration_no,
+        "decision": decision,
+        "status": iteration.status,
+        "failed_checks": failed_checks,
+        "hypothesis": (iteration.hypothesis_json or {}).get("statement"),
+        "candidate_prompt_version_id": iteration.candidate_prompt_version_id,
+    }
     if decision == "accept":
         campaign.status = "ACCEPTED"
         if iteration.candidate_prompt_version_id:
@@ -1218,6 +1583,7 @@ def rollback_campaign(
     campaign.published_prompt_version_id = version.id
     campaign.current_prompt_version_id = version.id
     campaign.status = "ROLLED_BACK"
+    campaign.auto_loop_enabled = False
     history.append(
         {
             "action": "rollback",
@@ -1240,6 +1606,33 @@ def rollback_campaign(
         },
         idempotency_key=f"rollback:{campaign.id}:{version.id}:{len(history)}",
     )
+    db.commit()
+    return _campaign_brief(db, campaign)
+
+
+@router.post("/campaigns/{campaign_id}/auto-loop/start", response_model=OptimizationCampaignBrief)
+def start_campaign_auto_loop(campaign_id: int, db: Session = Depends(get_db)):
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+    if campaign.status in {"PUBLISHED", "BUDGET_EXHAUSTED"}:
+        raise HTTPException(status_code=422, detail="当前任务状态不允许启动自动循环")
+    if is_running(campaign_id):
+        raise HTTPException(status_code=409, detail="自动循环已在运行")
+    # 没跑完的 baseline 不能作为自动循环的口径
+    _validate_baseline(_get_or_404(db, EvalTask, campaign.dev_baseline_eval_id, "Dev baseline"))
+    if campaign.holdout_baseline_eval_id is not None:
+        _validate_baseline(
+            _get_or_404(db, EvalTask, campaign.holdout_baseline_eval_id, "Holdout baseline")
+        )
+    campaign.auto_loop_enabled = True
+    db.commit()
+    start_auto_loop(campaign_id)
+    return _campaign_brief(db, campaign)
+
+
+@router.post("/campaigns/{campaign_id}/auto-loop/stop", response_model=OptimizationCampaignBrief)
+def stop_campaign_auto_loop(campaign_id: int, db: Session = Depends(get_db)):
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+    campaign.auto_loop_enabled = False
     db.commit()
     return _campaign_brief(db, campaign)
 

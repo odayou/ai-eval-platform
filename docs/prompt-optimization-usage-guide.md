@@ -1,8 +1,8 @@
 # 提示词自优化闭环使用指南
 
 > 适用范围：平台内闭环版本，无 MCP 层。  
-> 对应设计：[prompt-optimization-loop-design.md](prompt-optimization-loop-design.md) v3。  
-> 核心原则：**外部模型只负责推理，平台负责想、记、跑、判、发、回滚。**
+> 对应设计：[prompt-optimization-loop-design.md](prompt-optimization-loop-design.md) v3；实现已扩展自动多轮、三层门禁与预算硬闸，本指南以当前实现为准。  
+> 核心原则：**外部模型只负责推理，平台负责想、记、跑、判、发、回滚；发布和回滚永远留人工。**
 
 ---
 
@@ -19,16 +19,16 @@
 
 1. 用 baseline 报告记录“旧提示词”的效果。
 2. 从 dev baseline 的失败明细中提取标注建议。
-3. 由 Thinker 生成结构化的失败分析、假设和提示词补丁。
+3. 由 Thinker 生成结构化的失败分析、假设和提示词补丁，并给出标注建议供人工确认。
 4. 平台自动创建候选提示词版本。
 5. 平台复制 baseline 的评测口径，自动跑新评测。
-6. 平台按门禁判断新版本是否达标。
-7. 通过后人工确认发布；失败则进入下一轮。
-8. 发布后仍可回滚到旧版本。
+6. 平台按三层门禁判断新版本是否达标：`dev → validation → holdout`。
+7. 开启自动循环后，分析、改写、复测、判定、失败后进下一轮全部自动；门禁通过立即停下，**等待人工发布**。
+8. 发布后仍可回滚到旧版本，回滚也只由人工触发。
 
 一句话：
 
-> 不是把平台接到外部 Agent 上让它自己改，而是平台自己驱动闭环，外部模型只作为 Thinker 提供推理结果。
+> 不是把平台接到外部 Agent 上让它自己改，而是平台自己驱动闭环，外部模型只作为 Thinker 提供推理结果；预算耗尽或轮次用尽会自动停机，不会无限烧 token。
 
 ---
 
@@ -42,12 +42,16 @@
 | `{{__prompt__}}` | 请求模板里留给提示词的插槽 | 信封里的说明书夹层 | 运行时变量 `__prompt__` |
 | baseline | 旧提示词跑出来的结果 | 旧学生成绩单 | `EvalTask` / `EvalRowResult` |
 | dev | 用来分析失败、改提示词的题 | 练习卷 | dev baseline 的 `row_ids` |
+| validation | 候选复核用的题，决定是否值得继续 | 模拟考 | validation baseline 的 `row_ids` |
 | holdout | 最后验收用的密封题 | 期末考卷 | holdout baseline 的 `row_ids` |
 | 标注 | 告诉系统这题正确答案是什么、为什么 | 批卷备注 | `annotation_candidates_json` / `confirmed_annotations_json` |
 | Thinker | 帮你分析错题、改说明书的助教 | 助教 | `LLMConfig` 或 `EndpointTarget` |
 | 候选提示词 | 新版说明书草稿，还没上线 | 草稿 | `PromptVersion.status=candidate` |
 | 候选评测 | 用新提示词按同一口径重考 | 模拟考 | 新 `EvalTask` |
 | 门禁 | 平台判断新版是否达标的规则 | 分数线 | `GatePolicy` |
+| 反思 | 失败轮次留的经验，下一轮 Thinker 直接读 | 错题本摘要 | `OptimizationIteration.reflection_json` |
+| 自动循环 | 平台自己一轮轮跑，直到达标或停机 | 自动刷题机 | `POST .../auto-loop/start` |
+| token 预算 | Thinker 调用的总额度，用完即停 | 电费充值卡 | `thinker_token_budget` |
 | 发布 | 正式把新版说明书换上去 | 换正式说明书 | `EndpointTarget.current_prompt_version_id` |
 | 回滚 | 发现新版不好，换回旧说明书 | 撤销上线 | `POST .../rollback` |
 | `task_only` | 只记录评测结果，不改题库 | 只批改，不改卷子 | `EvalTask.result_save_mode` |
@@ -58,36 +62,46 @@
 
 开始之前需要准备：
 
-### 3.1 被测接口必须支持提示词注入
+### 3.1 被测接口：平台自动适配，不用你改模板
 
-请求模板必须包含：
+**不再要求**请求模板手工写好 `{{__prompt__}}`，也不要求你把提示词从模板里搬出来。创建优化任务时平台会自动识别：
 
-```json
-{
-  "system": "{{__prompt__}}",
-  "question": "{{user_input}}"
-}
+- 优先看 `messages[].role=system` 的 `content`；
+- 其次看顶层 `system_prompt` / `system` / `prompt` / `instruction` 字段；
+- 如果模板已经有 `{{__prompt__}}`，直接复用，不重复抽取。
+
+识别成功后，平台把抽出来的正文存成 `PromptVersion`，并在 **campaign 内部的配置快照**里把该字段替换成 `{{__prompt__}}`。后续 baseline 和所有候选评测都用这份快照，`subject_config_snapshot` 与原接口无关。
+
+重要性质：
+
+- **被测接口存档一行不改**，你原有的普通评测流程零影响；
+- 历史评测任务冻结了旧 `target_config`，也不受影响；
+- `PromptVersion.content` 只存提示词正文，`input_snapshot` 不保存注入后的提示词，保证原始数据行保真；
+- 如果你想继续使用旧接口跑普通评测，什么都不用动。
+
+识别不出来时（例如模板只有 `{{user_input}}`，或识别字段里混了别的业务变量占位符），平台会明确报错，不会瞎猜。这时二选一：
+
+1. 在表单里填 `prompt_field_path` 指定字段路径，例如 `messages.0.content`；
+2. 直接填写初始提示词正文，不走自动抽取。
+
+可以先调用预览接口确认识别结果，不写库：
+
+```text
+POST /api/optimization/prompt-preview
+{ "subject_endpoint_id": 12, "dev_baseline_eval_id": 34, "prompt_field_path": null }
 ```
 
-不能把提示词写死在请求模板里。
-
-当前实现中：
-
-- `PromptVersion.content` 只保存提示词正文；
-- `request_body_template` 只保存请求结构；
-- 执行评测时把正文注入运行时变量 `__prompt__`；
-- `input_snapshot` 不保存注入后的提示词，保证原始数据行保真。
-
-如果模板里没有 `{{__prompt__}}`，创建优化任务会被拒绝。
+返回 `prompt_text`、`field_path`、`source`、`injected_request_body_template`、`already_injected`。前端创建表单选完接口和 baseline 后会自动请求这个接口并展示识别结果。
 
 ### 3.2 至少准备一个 dev baseline
 
-要求：
+手动模式要求：
 
 - 评测类型是“接口实时评测”；
 - 状态是 `completed`；
 - 有 `scenario_snapshot`；
-- 有逐条失败明细。
+- 有逐条失败明细；
+- **提示词口径必须与 campaign 初始提示词一致**：baseline 要么带 `prompt_injection` 并指向同一版本，要么能从冻结的 `target_config` 里抽取出同样的正文。不一致直接 422 拒绝，提示“口径错配”，不会拿苹果比橘子。
 
 dev baseline 用于：
 
@@ -96,7 +110,7 @@ dev baseline 用于：
 - 标注建议；
 - 候选评测对比。
 
-也可以不手动准备：创建任务时选择“自动切分数据集并创建 baseline”，平台会按 `dataset_row_id + split_seed` 哈希切分，并自动创建 dev / validation / holdout baseline 评测任务。
+也可以不手动准备：创建任务时选择“自动切分数据集并创建 baseline”，平台会按 `dataset_row_id + split_seed` 哈希切分，并自动创建 dev / validation / holdout baseline 评测任务。自动切分模式下不需要选历史评测任务。
 
 切分规则：
 
@@ -106,26 +120,30 @@ dev baseline 用于：
 | 20 ~ 49 | dev 70% / holdout 30%，不做 validation |
 | < 20 | 只做 dev，不做 holdout |
 
-切分结果会冻结到 campaign 的 `split_snapshot`。
+切分结果会冻结到 campaign 的 `split_snapshot`。自动切分产生的 validation / holdout baseline 也会异步启动评测；自动循环启动前会等待 baseline 跑完，避免空口径判定。
 
 ### 3.3 建议准备一个 holdout baseline
 
 要求：
 
 - 与 dev baseline 使用不同数据行；
-- 同样是已完成的接口实时评测。
+- 同样是已完成的接口实时评测；
+- 提示词口径同样要与初始提示词对齐。
 
-holdout 只用于最终验收，不进入 Thinker 上下文。
+holdout 只用于最终验收，不进入 Thinker 上下文。平台不会把 holdout 的失败明细、正确答案或判断依据交给 Thinker。
 
-平台不会把 holdout 的失败明细、正确答案或判断依据交给 Thinker。
+注意 `GatePolicy.require_holdout_pass` 默认是 `false`：配了 holdout baseline 就会强制验收，不配则跳过这一关。想要最终验收务必配置。
 
-### 3.4 配置 Thinker
+### 3.4 配置 Thinker 与预算
 
-Thinker 默认走平台配置的外部 `LLMConfig`。
+Thinker 默认走平台配置的外部 `LLMConfig`。只有非 OpenAI 协议的外部 Agent 服务，才选择 `thinker_endpoint_id`。两类至少填一个；同时填写时以 `thinker_endpoint_id` 为准。
 
-只有非 OpenAI 协议的外部 Agent 服务，才选择 `thinker_endpoint_id`。
+预算相关：
 
-两类配置至少填一个；同时填写时以 `thinker_endpoint_id` 为准。
+- `thinker_token_budget`：Thinker 调用总 token 上限，默认 200000，范围 1000 ~ 5000000；
+- 调用次数上限 = `max_iterations × max_thinker_calls_per_iteration`（默认 5 × 3 = 15 次）；
+- 每次调用前先预留输入 + 输出 token，超预算立即拒绝并停机，**不重试、不发起付费请求**；实际 usage 累计到 campaign；
+- 预算耗尽时 campaign 置为 `BUDGET_EXHAUSTED`，写审计日志，后台循环停机。
 
 ---
 
@@ -144,25 +162,29 @@ Thinker 默认走平台配置的外部 `LLMConfig`。
 | 字段 | 说明 |
 |---|---|
 | 任务名称 | 例如“客服回答提示词优化” |
-| 被测接口 | 必须带 `{{__prompt__}}` 占位符 |
+| 被测接口 | 不必改模板，平台自动识别提示词；识别失败时用字段路径兜底 |
 | Baseline 来源 | 手动选择已有报告，或自动切分数据集并创建 baseline |
-| Dev baseline 报告 | 手动模式必填，用于失败分析和标注建议 |
+| Dev baseline 报告 | 手动模式必填，用于失败分析和标注建议，需通过口径校验 |
 | Holdout baseline 报告 | 手动模式可选，建议配置 |
 | 数据集 / 场景 / Baseline Judge LLM | 自动切分模式必填 |
-| 分层字段 / 切分种子 | 自动切分模式可选 |
+| 分层字段 / 切分种子 / 自动启动 baseline | 自动切分模式可选 |
 | Thinker LLM 配置 | 默认模型 |
 | Thinker Endpoint | 可选，覆盖 LLM 配置 |
 | 门禁策略 | 可不选，使用默认策略 |
-| 初始提示词名称 | 例如 `v0` |
-| 初始提示词正文 | 当前正在用的提示词正文 |
+| 最大迭代次数 | 默认 5，与 token 预算共同限制总轮数 |
+| Thinker token 预算 | 默认 200000，耗尽自动停机 |
+| 提示词字段路径 | 可选，自动识别失败时指定，如 `messages.0.content` |
+| 初始提示词名称 | 可选，留空自动生成 |
+| 初始提示词正文 | 可选；留空则由平台从接口模板或 baseline 抽取，也可手动覆盖识别结果 |
 
-创建时平台会做三件事：
+创建时平台会做四件事：
 
-1. 把初始提示词存成 `PromptVersion`。
-2. 把它置为 `published`，作为回滚起点。
-3. 让被测接口当前指向这个版本。
+1. 解析初始提示词：显式版本 > 显式正文 > baseline 已注入版本 > 从模板抽取；
+2. 存成 `PromptVersion` 并置为 `published`，作为回滚起点；
+3. 生成注入版配置写入 `campaign.subject_config_snapshot`，被测接口存档不改；
+4. 让被测接口当前指向这个版本，并写入审计日志（含抽取来源）。
 
-### 4.2 执行 Thinker 迭代
+### 4.2 执行 Thinker 迭代（手动单轮）
 
 在任务详情页点：
 
@@ -172,26 +194,19 @@ Thinker 默认走平台配置的外部 `LLMConfig`。
 
 平台自动执行：
 
-1. 只读 dev baseline 的失败样本。
-2. 生成结构化输出：
-   - `diagnosis`
-   - `hypothesis`
-   - `annotation_candidates`
-   - `prompt_patch`
-3. 校验输出：
-   - 证据行必须属于 dev；
-   - `prompt_patch.type` 只能是 `replace_text` 或 `full_rewrite`；
-   - `replace_text.old_text` 必须在当前提示词中唯一存在。
-4. 生成候选 `PromptVersion`。
-5. 复制 baseline 的 `scenario_snapshot`、`llm_config_id`、`row_ids`。
-6. 使用 campaign 冻结的被测接口配置快照创建候选 `EvalTask`，强制 `task_only`。
-7. 启动评测。
+1. 只读 dev baseline 的失败样本；
+2. 读取历史迭代的 `confirmed_annotations_json` 和 `reflection_json`（反思零额外模型调用）；
+3. 生成结构化输出：`diagnosis`、`hypothesis`、`annotation_candidates`、`prompt_patch`；
+4. 校验输出：证据行必须属于 dev；`prompt_patch.type` 只能是 `replace_text` 或 `full_rewrite`；`replace_text.old_text` 必须在当前提示词中唯一存在；
+5. 生成候选 `PromptVersion`；
+6. 复制 baseline 的 `scenario_snapshot`、`llm_config_id`、`row_ids`；
+7. 使用 campaign 冻结的注入版配置快照创建候选 `EvalTask`，强制 `task_only`；
+8. 启动评测。
 
 注意：
 
-- 迭代期间 **不会** 把候选版本提升为 `current_prompt_version_id`；
-- 只有迭代被 `accept` 或 `publish` 后，`current_prompt_version_id` 才会推进；
-- 这样可以避免上一轮失败的候选提示词级联污染下一轮迭代。
+- `accept` 只推进 `campaign.current_prompt_version_id`，被测接口的 `current_prompt_version_id` **只在发布时推进**；
+- 存在“已 accept 但未发布”的迭代时，新一轮迭代会被阻塞，前端会禁用迭代按钮并提示先发布或回滚，避免口径分叉。
 
 ### 4.3 手工提交补丁
 
@@ -222,7 +237,7 @@ Thinker 默认走平台配置的外部 `LLMConfig`。
 
 平台仍然会执行同样的校验和候选评测流程。
 
-### 4.4 刷新判定
+### 4.4 刷新判定（三层门禁）
 
 评测完成后点：
 
@@ -230,23 +245,27 @@ Thinker 默认走平台配置的外部 `LLMConfig`。
 刷新判定
 ```
 
-结果：
+门禁链是分阶段的，每次刷新只推进到下一阶段：
 
-- `GATE_PASSED`：门禁通过；
+```text
+dev 评测通过 → 自动创建 validation 候选评测
+→ validation 通过 → 自动创建 holdout 候选评测
+→ holdout 通过 → GATE_PASSED（停下等人工发布）
+```
+
+规则：
+
+- **validation** 只在 dev 通过后跑，对比 validation baseline，通过率下降超过 `validation_pass_rate_tolerance`（默认 0.01）即不通过；不通过直接 `GATE_FAILED` 早停，不跑更贵的 holdout；最多重建 3 次，写 `iteration.validation_launch` 审计。
+- **holdout** 验收主要看“是否不回归”，允许比 holdout baseline 低不超过 `holdout_pass_rate_tolerance`（默认 0.01）；失败或取消时最多 3 次预算内自动重建。
+- dev / validation / holdout baseline 还在运行时刷新，会保持 `EVAL_RUNNING` 等待，**不会误判失败**。
+
+结果状态：
+
+- `GATE_PASSED`：三层门禁全部通过；
 - `GATE_FAILED`：门禁未通过；
 - `DISCARDED`：评测失败或取消。
 
-如果配置了 holdout：
-
-```text
-dev 门禁通过 → 平台自动创建 holdout 候选评测 → 再刷新一次 → 得出最终门禁结果
-```
-
-holdout 验收主要看“是否不回归”，允许比 holdout baseline 低不超过 `holdout_pass_rate_tolerance`。
-
-holdout 评测如果失败或被取消，平台会在最多 3 次预算内自动重建一次新的 holdout 评测，不会让迭代永久卡死；预算用尽仍未通过时，最终门禁会标记为未通过。
-
-### 4.5 判定
+### 4.5 判定与反思
 
 门禁通过后点：
 
@@ -254,15 +273,47 @@ holdout 评测如果失败或被取消，平台会在最多 3 次预算内自动
 执行判定
 ```
 
-默认 `auto_publish=false`，所以这一步只是确认，不会自动上线。
+默认 `auto_publish=false`，所以这一步只是确认，不会自动上线。即使把 `auto_publish` 打开，**dev 样本 < 20 时仍然禁止自动发布**（平台硬约束，改 `min_sample_size` 也绕不过）。
 
-### 4.6 发布
+每次判定都会自动生成 `reflection_json`：失败门禁项、本轮假设、候选版本 ID。零额外模型调用，下一轮 Thinker 直接读取，详情页可查看。
+
+### 4.6 自动多轮（可选）
+
+详情页点：
+
+```text
+自动多轮
+```
+
+平台在后台线程自动执行：
+
+```text
+Thinker 迭代 → dev 评测 → validation → holdout → 门禁判定
+→ 通过：停机，等人工发布
+→ 失败：写反思，自动进入下一轮
+```
+
+停止条件（任一命中即停并写审计）：
+
+- 门禁通过；
+- 达到 `max_iterations`；
+- token 预算耗尽（`BUDGET_EXHAUSTED`）；
+- 人工点“停止”；
+- 执行发布或回滚（会强制关闭自动循环，避免后台改已上线提示词）。
+
+启动前会校验 dev / holdout baseline 已 `completed`。运行中同一任务不会重复启动。前端会轮询展示 dev / validation / holdout 状态和 token 消耗。
+
+**自动循环永远不会自己发布、不会自己回滚**——这两步只留人工。
+
+### 4.7 发布
 
 判定为 `accept` 后点：
 
 ```text
 发布该版本
 ```
+
+前置条件：门禁通过、holdout 验收已完成（若配置了 holdout）、迭代已被接受。
 
 发布动作只切换：
 
@@ -279,7 +330,7 @@ EndpointTarget.current_prompt_version_id
 
 重复点击“发布”是幂等的：如果目标版本已经是当前生产版本，不会重复追加发布历史和审计记录。
 
-### 4.7 回滚
+### 4.8 回滚
 
 如果新版效果不好，点：
 
@@ -287,9 +338,7 @@ EndpointTarget.current_prompt_version_id
 回滚版本
 ```
 
-选择旧版本即可。
-
-回滚也是只切换当前提示词指针，历史评测不受影响。
+选择旧版本即可。回滚同样只切换当前提示词指针，历史评测不受影响，且会关闭自动循环。
 
 ---
 
@@ -465,14 +514,15 @@ dev baseline 失败明细
 
 当前用户已经可以：
 
-1. 创建优化任务。
-2. 执行 Thinker 迭代。
-3. 查看 Thinker 给出的诊断、假设和标注建议。
-4. 在“标注工作台”逐条编辑、采纳、确认、驳回标注。
-5. 从 dev baseline 报告明细一键进入标注工作台。
-6. 手工提交提示词补丁。
-7. 刷新门禁判定。
-8. 发布和回滚。
+1. 创建优化任务（接口模板不用改，平台自动抽取提示词）；
+2. 手动执行 Thinker 迭代，或开启自动多轮；
+3. 查看 Thinker 给出的诊断、假设、标注建议和反思；
+4. 在“标注工作台”逐条编辑、采纳、确认、驳回标注；
+5. 从 dev baseline 报告明细一键进入标注工作台；
+6. 手工提交提示词补丁；
+7. 刷新三层门禁判定（dev → validation → holdout）；
+8. 发布和回滚（仅人工）；
+9. 查看 token 预算消耗、审计记录与各阶段评测状态。
 
 ### 7.2 已完成的标注增强
 
@@ -505,7 +555,7 @@ AuditLog
 
 - `DatasetRowAnnotation`：逐行标注的权威记录，不覆盖原始数据集；
 - `AnnotationVersion`：一批已确认标注形成的版本快照；
-- `AuditLog`：创建任务、迭代、标注保存/确认、判定、发布、回滚等关键动作审计。
+- `AuditLog`：创建任务、迭代、标注保存/确认、判定、发布、回滚、自动循环停机等关键动作审计。
 
 当前行为：
 
@@ -515,16 +565,26 @@ AuditLog
 - 优化任务详情页新增“审计记录”Tab；
 - 标注工作台展示当前 campaign 的标注版本。
 
+### 7.4 已知边界
+
+- validation 参与门禁会增加评测调用成本；这部分不计入 Thinker 专用 token 预算，而是通过 `max_iterations` 间接约束。需要精确计入得改评测引擎的 token 统计。
+- `require_holdout_pass` 默认 `false`，不配 holdout 的 campaign 跑的是“半闭环”，没有最终验收。
+- 提示词字段实在识别不出来时仍需人工指定路径或填正文，这是必要兜底。
+
 ---
 
 ## 八、常见误区
 
 | 误区 | 正确理解 |
 |---|---|
-| “AI 改提示词就是直接改被测接口模板” | 不是。平台只改 `PromptVersion`，模板保持不变 |
+| “AI 改提示词就是直接改被测接口模板” | 不是。平台只改 `PromptVersion` 和 campaign 配置快照，接口存档不动 |
+| “必须先手工把接口模板改成 `{{__prompt__}}`” | 不用。平台自动抽取并生成注入版快照；识别失败才需指定字段路径或填正文 |
+| “旧评测任务会因为我建了优化任务而改口径” | 不会。历史任务冻结了 `target_config`，版本正文也不可变 |
 | “标注就是改数据集” | 不是。标注是叠加层，不覆盖原始数据 |
 | “holdout 失败明细也可以给 Thinker 看” | 不行。holdout 只用于最终验收 |
-| “门禁通过后自动发布” | 默认不会。`auto_publish=false` |
+| “门禁通过后自动发布” | 不会。发布永远留人工；即使开 `auto_publish`，样本 < 20 也被硬拦 |
+| “自动循环会无限烧 token” | 不会。受 `max_iterations`、调用次数上限、`thinker_token_budget` 三重约束，耗尽立即停机 |
+| “validation 不过还会跑 holdout” | 不会。validation 失败立即早停，省掉更贵的 holdout |
 | “回滚会影响历史报告” | 不会。历史评测任务已有冻结配置 |
 | “候选评测可以写回数据集” | 不行。候选评测强制 `task_only` |
 | “所有报告都能直接标注用于优化” | 不行。只有 campaign 的 dev baseline 可以 |
@@ -534,9 +594,10 @@ AuditLog
 ## 九、推荐操作口诀
 
 ```text
-先有旧报告，再建优化任务；
-dev 用来学，holdout 用来考；
+选接口、建任务，模板不用先改造；
+平台自动抽提示词，口径对齐才开跑；
+dev 用来学，validation 用来筛，holdout 用来考；
 Thinker 出建议，人工来确认；
-门禁通过后再发布，效果不好就回滚；
-原始数据不改，提示词版本化。
+自动循环跑到门禁过，发布回滚人来做；
+原始数据不改，预算耗尽就停，提示词版本化。
 ```

@@ -192,6 +192,65 @@ def ensure_runtime_schema() -> None:
                 connection.execute(
                     text("ALTER TABLE optimization_campaigns ADD COLUMN subject_config_snapshot JSON")
                 )
+        campaign_budget_additions = {
+            "auto_loop_enabled": "ALTER TABLE optimization_campaigns ADD COLUMN auto_loop_enabled BOOLEAN DEFAULT 0",
+            "thinker_call_count": "ALTER TABLE optimization_campaigns ADD COLUMN thinker_call_count INTEGER DEFAULT 0",
+            "thinker_token_count": "ALTER TABLE optimization_campaigns ADD COLUMN thinker_token_count INTEGER DEFAULT 0",
+            "thinker_token_budget": "ALTER TABLE optimization_campaigns ADD COLUMN thinker_token_budget INTEGER DEFAULT 200000",
+        }
+        missing_budget_sql = [
+            sql for name, sql in campaign_budget_additions.items() if name not in campaign_columns
+        ]
+        if missing_budget_sql:
+            with engine.begin() as connection:
+                for sql in missing_budget_sql:
+                    connection.execute(text(sql))
+                connection.execute(
+                    text(
+                        "UPDATE optimization_campaigns SET thinker_token_budget = 200000 "
+                        "WHERE thinker_token_budget IS NULL"
+                    )
+                )
+
+    if "optimization_iterations" in table_names:
+        iteration_columns = {
+            column["name"] for column in inspector.get_columns("optimization_iterations")
+        }
+        iteration_additions = {
+            "reflection_json": "ALTER TABLE optimization_iterations ADD COLUMN reflection_json JSON",
+            "validation_eval_task_id": "ALTER TABLE optimization_iterations ADD COLUMN validation_eval_task_id INTEGER",
+            "validation_attempts": "ALTER TABLE optimization_iterations ADD COLUMN validation_attempts INTEGER DEFAULT 0",
+        }
+        missing_iteration_sql = [
+            sql for name, sql in iteration_additions.items() if name not in iteration_columns
+        ]
+        if missing_iteration_sql:
+            with engine.begin() as connection:
+                for sql in missing_iteration_sql:
+                    connection.execute(text(sql))
+                connection.execute(
+                    text(
+                        "UPDATE optimization_iterations SET validation_attempts = 0 "
+                        "WHERE validation_attempts IS NULL"
+                    )
+                )
+
+    if "gate_policies" in table_names:
+        gate_columns = {column["name"] for column in inspector.get_columns("gate_policies")}
+        if "validation_pass_rate_tolerance" not in gate_columns:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "ALTER TABLE gate_policies ADD COLUMN "
+                        "validation_pass_rate_tolerance FLOAT DEFAULT 0.01"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "UPDATE gate_policies SET validation_pass_rate_tolerance = 0.01 "
+                        "WHERE validation_pass_rate_tolerance IS NULL"
+                    )
+                )
 
     if "scenario_metrics" in table_names:
         scenario_metric_columns = {column["name"] for column in inspector.get_columns("scenario_metrics")}

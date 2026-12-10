@@ -19,6 +19,8 @@ import {
   ArrowLeftOutlined,
   CheckCircleOutlined,
   EditOutlined,
+  PauseCircleOutlined,
+  PlayCircleOutlined,
   ReloadOutlined,
   RollbackOutlined,
   SaveOutlined,
@@ -40,6 +42,7 @@ const statusColor: Record<string, string> = {
   PUBLISHED: 'success',
   REJECTED: 'error',
   ROLLED_BACK: 'warning',
+  BUDGET_EXHAUSTED: 'warning',
 };
 
 const iterationStatusColor: Record<string, string> = {
@@ -127,15 +130,17 @@ const OptimizationDetailPage: React.FC = () => {
       item.status === 'EVAL_RUNNING' ||
       item.eval_task_status === 'running' ||
       item.eval_task_status === 'pending' ||
+      item.validation_task_status === 'running' ||
+      item.validation_task_status === 'pending' ||
       item.holdout_task_status === 'running' ||
       item.holdout_task_status === 'pending',
   );
 
   useEffect(() => {
-    if (!hasRunning) return;
+    if (!hasRunning && !detail?.campaign.auto_loop_enabled) return;
     const timer = window.setInterval(loadDetail, 2000);
     return () => window.clearInterval(timer);
-  }, [hasRunning, loadDetail]);
+  }, [hasRunning, detail?.campaign.auto_loop_enabled, loadDetail]);
 
   const runAction = async (action: () => Promise<any>, successText: string) => {
     setBusy(true);
@@ -312,6 +317,9 @@ const OptimizationDetailPage: React.FC = () => {
       render: (_: unknown, record: OptimizationIteration) => (
         <Space direction="vertical" size={0}>
           <Text type="secondary">dev: {record.eval_task_status || '-'}</Text>
+          {record.validation_task_status && (
+            <Text type="secondary">validation: {record.validation_task_status}</Text>
+          )}
           {record.holdout_task_status && (
             <Text type="secondary">holdout: {record.holdout_task_status}</Text>
           )}
@@ -366,6 +374,11 @@ const OptimizationDetailPage: React.FC = () => {
   const currentVersion = versions.find((item) => item.id === campaign.current_prompt_version_id);
   const publishedVersion = versions.find(
     (item) => item.id === campaign.published_prompt_version_id,
+  );
+  const pendingPublish = iterations.some(
+    (item) =>
+      item.decision === 'accept' &&
+      campaign.published_prompt_version_id !== item.candidate_prompt_version_id,
   );
 
   const renderIterationDetail = (iteration: OptimizationIteration | null) => {
@@ -479,6 +492,12 @@ const OptimizationDetailPage: React.FC = () => {
           <Text strong>假设</Text>
           <pre style={{ background: '#fafafa', padding: 12, overflow: 'auto', maxHeight: 220 }}>
             {JSON.stringify(iteration.hypothesis_json || {}, null, 2)}
+          </pre>
+        </div>
+        <div>
+          <Text strong>反思记录</Text>
+          <pre style={{ background: '#fafafa', padding: 12, overflow: 'auto', maxHeight: 220 }}>
+            {JSON.stringify(iteration.reflection_json || {}, null, 2)}
           </pre>
         </div>
       </Space>
@@ -739,6 +758,10 @@ const OptimizationDetailPage: React.FC = () => {
               </Tag>
             </Descriptions.Item>
             <Descriptions.Item label="门禁策略">{policy.name}</Descriptions.Item>
+            <Descriptions.Item label="Thinker 预算">
+              {campaign.thinker_token_count ?? 0} / {campaign.thinker_token_budget ?? 200000} token
+              （{campaign.thinker_call_count ?? 0} 次调用）
+            </Descriptions.Item>
             <Descriptions.Item label="发布历史" span={2}>
               {campaign.publish_history?.length || 0} 条
             </Descriptions.Item>
@@ -749,17 +772,46 @@ const OptimizationDetailPage: React.FC = () => {
               icon={<ThunderboltOutlined />}
               loading={busy}
               onClick={handleThinkerIterate}
-              disabled={campaign.status === 'PUBLISHED'}
+              disabled={campaign.status === 'PUBLISHED' || pendingPublish}
             >
               执行 Thinker 迭代
             </Button>
-            <Button onClick={() => setPatchModalOpen(true)} disabled={campaign.status === 'PUBLISHED'}>
+            <Button
+              onClick={() => setPatchModalOpen(true)}
+              disabled={campaign.status === 'PUBLISHED' || pendingPublish}
+            >
               手工提交补丁
             </Button>
             <Button icon={<RollbackOutlined />} onClick={() => setRollbackModalOpen(true)}>
               回滚版本
             </Button>
+            <Button
+              icon={<PlayCircleOutlined />}
+              loading={busy}
+              disabled={
+                !!campaign.auto_loop_enabled ||
+                campaign.status === 'PUBLISHED' ||
+                campaign.status === 'BUDGET_EXHAUSTED'
+              }
+              onClick={() => runAction(() => api.startOptimizationAutoLoop(campaignId), '自动多轮已启动')}
+            >
+              启动自动多轮
+            </Button>
+            <Button
+              icon={<PauseCircleOutlined />}
+              loading={busy}
+              disabled={!campaign.auto_loop_enabled}
+              onClick={() => runAction(() => api.stopOptimizationAutoLoop(campaignId), '自动多轮已停止')}
+            >
+              停止自动多轮
+            </Button>
           </Space>
+          {campaign.auto_loop_enabled && (
+            <Text type="secondary">自动循环中：分析、改写、复测、门禁失败后自动进入下一轮；门禁通过会停下等待人工发布。</Text>
+          )}
+          {pendingPublish && (
+            <Text type="warning">有已接受但未发布的迭代，请先发布或回滚后再继续。</Text>
+          )}
         </Space>
       ),
     },

@@ -17,6 +17,11 @@ from app.core.endpoint_eval import extract_eval_fields, invoke_endpoint, parse_j
 
 logger = logging.getLogger(__name__)
 
+
+class ThinkerBudgetExceeded(RuntimeError):
+    """预算耗尽：必须立即停机，不能重试或开下一轮。"""
+
+
 THINKER_SYSTEM_PROMPT = """你是提示词优化助手。只输出严格 JSON 对象，不要输出 Markdown 或解释。
 字段必须为 diagnosis / hypothesis / annotation_candidates / prompt_patch / confidence / rationale。
 diagnosis.evidence_row_ids 与 annotation_candidates[].row_id 必须来自输入中的 dev 样本。
@@ -65,6 +70,48 @@ class ThinkerOutput(BaseModel):
     rationale: str = ""
 
     model_config = ConfigDict(extra="ignore")
+
+
+def _estimate_tokens(text: Any) -> int:
+    return max(1, (len(str(text or "")) + 3) // 4)
+
+
+def _budget_state(campaign: Any) -> tuple[int, int, int, int]:
+    policy = getattr(campaign, "gate_policy", None)
+    per_iteration = (
+        int(getattr(policy, "max_thinker_calls_per_iteration", 3) or 3)
+        if policy is not None
+        else 3
+    )
+    max_iterations = int(getattr(campaign, "max_iterations", 5) or 5)
+    max_calls = max(1, min(50, max_iterations * per_iteration))
+    return (
+        int(getattr(campaign, "thinker_call_count", 0) or 0),
+        int(getattr(campaign, "thinker_token_count", 0) or 0),
+        int(getattr(campaign, "thinker_token_budget", 200000) or 200000),
+        max_calls,
+    )
+
+
+def _reserve_thinker_budget(campaign: Any, estimated_tokens: int) -> None:
+    calls, tokens, budget, max_calls = _budget_state(campaign)
+    if calls >= max_calls:
+        raise ThinkerBudgetExceeded(
+            f"Thinker 调用次数已达上限 {max_calls}，停止自动迭代"
+        )
+    if tokens + estimated_tokens > budget:
+        raise ThinkerBudgetExceeded(
+            f"Thinker token 预算耗尽：已用 {tokens}，本次预计 {estimated_tokens}，上限 {budget}"
+        )
+
+
+def _record_thinker_usage(campaign: Any, usage: Any, fallback_text: str) -> None:
+    calls, tokens, budget, _max_calls = _budget_state(campaign)
+    used = getattr(usage, "total_tokens", None) if usage is not None else None
+    if used is None:
+        used = _estimate_tokens(fallback_text)
+    campaign.thinker_call_count = calls + 1
+    campaign.thinker_token_count = tokens + int(used)
 
 
 def parse_thinker_output(raw: str | None) -> ThinkerOutput:
@@ -239,6 +286,7 @@ def build_thinker_payload(
                         "diagnosis": item.diagnosis_json,
                         "hypothesis": item.hypothesis_json,
                         "decision": item.decision,
+                        "reflection": getattr(item, "reflection_json", None),
                     }
                     for item in previous_iterations
                 ],
@@ -281,6 +329,8 @@ async def call_thinker(db: Session, campaign: Any, payload: Dict[str, Any]) -> s
     """只调用平台配置的外部模型服务；默认 LLMConfig，显式配置时走 EndpointTarget。"""
 
     payload_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    # 预留输出 token，先拦住再调用；预算不足时绝不发起新的付费请求。
+    _reserve_thinker_budget(campaign, _estimate_tokens(payload_text) + 4096)
 
     if campaign.thinker_endpoint_id:
         from app.models.endpoint_target import EndpointTarget
@@ -303,6 +353,7 @@ async def call_thinker(db: Session, campaign: Any, payload: Dict[str, Any]) -> s
         raw = extracted.get("response") or response_payload.get("answer") or response_payload.get("raw_response")
         if not raw:
             raise ValueError("Thinker endpoint 未返回可解析内容")
+        _record_thinker_usage(campaign, None, payload_text + str(raw))
         return str(raw)
 
     if not campaign.thinker_llm_config_id:
@@ -345,7 +396,9 @@ async def call_thinker(db: Session, campaign: Any, payload: Dict[str, Any]) -> s
             temperature=llm_config.temperature if llm_config.temperature is not None else 0.01,
             max_tokens=min(int(llm_config.max_tokens or 2048), 4096),
         )
-    return response.choices[0].message.content or ""
+    raw = response.choices[0].message.content or ""
+    _record_thinker_usage(campaign, getattr(response, "usage", None), payload_text + raw)
+    return raw
 
 
 async def think_with_retry(
@@ -366,6 +419,9 @@ async def think_with_retry(
             output = parse_thinker_output(raw)
             validate_thinker_output(output, current_prompt, allowed_dev_row_ids)
             return output, raw
+        except ThinkerBudgetExceeded:
+            # 预算是硬闸，重试只会继续烧钱，直接上抛停机。
+            raise
         except Exception as exc:
             last_error = exc
             logger.warning("Thinker 输出校验失败: %s", exc)

@@ -37,3 +37,4 @@ frontend/tsconfig.tsbuildinfo
 .vscode/
 *.swp
 *.swo
+.workbuddy/

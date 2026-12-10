@@ -53,6 +53,7 @@ class GatePolicy(Base):
     min_slice_sample_size = Column(Integer, default=10, nullable=False)
     max_slice_regression = Column(Float, default=0.05, nullable=False)
     holdout_pass_rate_tolerance = Column(Float, default=0.01, nullable=False)
+    validation_pass_rate_tolerance = Column(Float, default=0.01, nullable=False)
     max_latency_ratio = Column(Float, default=1.2, nullable=False)
     max_latency_ms = Column(Integer, nullable=True)
     max_cost = Column(Float, nullable=True)
@@ -88,6 +89,11 @@ class OptimizationCampaign(Base):
     gate_policy_id = Column(Integer, ForeignKey("gate_policies.id"), nullable=False)
     max_iterations = Column(Integer, default=5, nullable=False)
     current_iteration = Column(Integer, default=0, nullable=False)
+    # 自动多轮与 token 硬预算：成本失控时立即停机，不靠模型自觉
+    auto_loop_enabled = Column(Boolean, default=False, nullable=False)
+    thinker_call_count = Column(Integer, default=0, nullable=False)
+    thinker_token_count = Column(Integer, default=0, nullable=False)
+    thinker_token_budget = Column(Integer, default=200000, nullable=False)
     split_snapshot = Column(JSON, nullable=True)
     publish_history = Column(JSON, nullable=True)
     # 冻结被测接口配置快照，保证候选评测与 baseline 同口径
@@ -129,10 +135,13 @@ class OptimizationIteration(Base):
     base_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
     candidate_prompt_version_id = Column(Integer, ForeignKey("prompt_versions.id"), nullable=True)
     eval_task_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=True)
+    validation_eval_task_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=True)
+    validation_attempts = Column(Integer, default=0, nullable=False)
     holdout_eval_task_id = Column(Integer, ForeignKey("eval_tasks.id"), nullable=True)
     holdout_attempts = Column(Integer, default=0, nullable=False)
     report_summary_snapshot = Column(JSON, nullable=True)
     gate_result_json = Column(JSON, nullable=True)
+    reflection_json = Column(JSON, nullable=True)
     decision = Column(String(50), nullable=True)
     decision_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=func.now())
@@ -140,6 +149,7 @@ class OptimizationIteration(Base):
 
     campaign = relationship("OptimizationCampaign", back_populates="iterations")
     eval_task = relationship("EvalTask", foreign_keys=[eval_task_id])
+    validation_eval_task = relationship("EvalTask", foreign_keys=[validation_eval_task_id])
     holdout_eval_task = relationship("EvalTask", foreign_keys=[holdout_eval_task_id])
     candidate_prompt_version = relationship("PromptVersion", foreign_keys=[candidate_prompt_version_id])
 

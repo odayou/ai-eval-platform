@@ -46,6 +46,7 @@ class GatePolicyBase(BaseModel):
     min_slice_sample_size: int = 10
     max_slice_regression: float = 0.05
     holdout_pass_rate_tolerance: float = 0.01
+    validation_pass_rate_tolerance: float = 0.01
     max_latency_ratio: float = 1.2
     max_latency_ms: Optional[int] = None
     max_cost: Optional[float] = None
@@ -73,6 +74,7 @@ class GatePolicyUpdate(BaseModel):
     min_slice_sample_size: Optional[int] = None
     max_slice_regression: Optional[float] = None
     holdout_pass_rate_tolerance: Optional[float] = None
+    validation_pass_rate_tolerance: Optional[float] = None
     max_latency_ratio: Optional[float] = None
     max_latency_ms: Optional[int] = None
     max_cost: Optional[float] = None
@@ -111,8 +113,11 @@ class OptimizationCampaignCreate(BaseModel):
     initial_prompt_version_id: Optional[int] = None
     initial_prompt_name: Optional[str] = None
     initial_prompt_content: Optional[str] = None
+    # 旧接口提示词写死在模板里时，可显式指定从哪个字段抽取
+    prompt_field_path: Optional[str] = None
     gate_policy_id: Optional[int] = None
     max_iterations: Optional[int] = None
+    thinker_token_budget: int = Field(default=200000, ge=1000, le=5000000)
 
     @model_validator(mode="after")
     def initial_prompt_required(self):
@@ -128,11 +133,23 @@ class OptimizationCampaignCreate(BaseModel):
             ]
             if missing:
                 raise ValueError(f"自动切分模式缺少字段: {', '.join(missing)}")
-        if self.initial_prompt_version_id is None and not (self.initial_prompt_content or "").strip():
-            raise ValueError("请选择初始提示词版本，或填写 initial_prompt_content")
-        if self.initial_prompt_version_id is None and not (self.initial_prompt_name or "").strip():
-            raise ValueError("新建初始提示词时请填写 initial_prompt_name")
+        # 初始提示词可留空：平台会从被测接口模板或 baseline 自动抽取
         return self
+
+
+class PromptPreviewRequest(BaseModel):
+    subject_endpoint_id: int
+    dev_baseline_eval_id: Optional[int] = None
+    prompt_field_path: Optional[str] = None
+
+
+class PromptPreviewResponse(BaseModel):
+    prompt_text: Optional[str] = None
+    field_path: Optional[str] = None
+    source: Optional[str] = None
+    prompt_version_id: Optional[int] = None
+    injected_request_body_template: Optional[str] = None
+    already_injected: bool = False
 
 
 class OptimizationCampaignBrief(BaseModel):
@@ -151,6 +168,10 @@ class OptimizationCampaignBrief(BaseModel):
     gate_policy_id: int
     max_iterations: int
     current_iteration: int
+    auto_loop_enabled: bool = False
+    thinker_call_count: int = 0
+    thinker_token_count: int = 0
+    thinker_token_budget: int = 200000
     split_snapshot: Optional[Dict[str, Any]] = None
     publish_history: Optional[List[Dict[str, Any]]] = None
     created_at: datetime
@@ -174,10 +195,13 @@ class OptimizationIterationBrief(BaseModel):
     base_prompt_version_id: Optional[int] = None
     candidate_prompt_version_id: Optional[int] = None
     eval_task_id: Optional[int] = None
+    validation_eval_task_id: Optional[int] = None
+    validation_attempts: int = 0
     holdout_eval_task_id: Optional[int] = None
     holdout_attempts: int = 0
     report_summary_snapshot: Optional[Dict[str, Any]] = None
     gate_result_json: Optional[Dict[str, Any]] = None
+    reflection_json: Optional[Dict[str, Any]] = None
     decision: Optional[str] = None
     decision_reason: Optional[str] = None
     created_at: datetime
@@ -186,6 +210,7 @@ class OptimizationIterationBrief(BaseModel):
     candidate_prompt_content: Optional[str] = None
     eval_task_status: Optional[str] = None
     eval_task_pass_rate: Optional[float] = None
+    validation_task_status: Optional[str] = None
     holdout_task_status: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)

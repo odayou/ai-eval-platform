@@ -198,6 +198,12 @@ export const createPromptVersion = (data: any) => api.post('/optimization/prompt
 
 export const listOptimizationCampaigns = () => api.get('/optimization/campaigns').then(r => r.data);
 export const createOptimizationCampaign = (data: any) => api.post('/optimization/campaigns', data).then(r => r.data);
+
+export const previewOptimizationPrompt = (data: {
+  subject_endpoint_id: number;
+  dev_baseline_eval_id?: number | null;
+  prompt_field_path?: string | null;
+}) => api.post('/optimization/prompt-preview', data).then(r => r.data);
 export const getOptimizationCampaign = (id: number) => api.get(`/optimization/campaigns/${id}`).then(r => r.data);
 export const iterateOptimizationCampaign = (id: number, data: any) =>
   api.post(`/optimization/campaigns/${id}/iterate`, data).then(r => r.data);
@@ -217,5 +223,9 @@ export const publishOptimizationCampaign = (id: number, data: any = {}) =>
   api.post(`/optimization/campaigns/${id}/publish`, data).then(r => r.data);
 export const rollbackOptimizationCampaign = (id: number, data: any = {}) =>
   api.post(`/optimization/campaigns/${id}/rollback`, data).then(r => r.data);
+export const startOptimizationAutoLoop = (id: number) =>
+  api.post(`/optimization/campaigns/${id}/auto-loop/start`).then(r => r.data);
+export const stopOptimizationAutoLoop = (id: number) =>
+  api.post(`/optimization/campaigns/${id}/auto-loop/stop`).then(r => r.data);
 
 export default api;

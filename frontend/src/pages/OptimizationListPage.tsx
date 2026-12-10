@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  Alert,
   Button,
   Form,
   Input,
+  InputNumber,
   Modal,
   Select,
   Space,
@@ -12,7 +14,7 @@ import {
   Typography,
   message,
 } from 'antd';
-import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import { LoadingOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 
 import * as api from '../services/api';
 import type { OptimizationCampaign } from '../types';
@@ -35,6 +37,9 @@ const OptimizationListPage: React.FC = () => {
   const navigate = useNavigate();
   const [form] = Form.useForm();
   const creationMode = Form.useWatch('creation_mode', form) || 'manual';
+  const watchedEndpointId = Form.useWatch('subject_endpoint_id', form);
+  const watchedBaselineId = Form.useWatch('dev_baseline_eval_id', form);
+  const watchedFieldPath = Form.useWatch('prompt_field_path', form);
   const [campaigns, setCampaigns] = useState<OptimizationCampaign[]>([]);
   const [reports, setReports] = useState<any[]>([]);
   const [endpoints, setEndpoints] = useState<any[]>([]);
@@ -45,6 +50,9 @@ const OptimizationListPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [promptPreview, setPromptPreview] = useState<any | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const loadResources = useCallback(async () => {
     const [reportData, endpointData, llmData, policyData, datasetData, scenarioData] = await Promise.all([
@@ -80,6 +88,41 @@ const OptimizationListPage: React.FC = () => {
     loadResources();
   }, [loadCampaigns, loadResources]);
 
+  useEffect(() => {
+    if (!watchedEndpointId) {
+      setPromptPreview(null);
+      setPreviewError(null);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    api
+      .previewOptimizationPrompt({
+        subject_endpoint_id: watchedEndpointId,
+        dev_baseline_eval_id: creationMode === 'manual' ? watchedBaselineId || null : null,
+        prompt_field_path: watchedFieldPath || null,
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setPromptPreview(data);
+        if (data?.prompt_text && !form.getFieldValue('initial_prompt_content')) {
+          form.setFieldsValue({ initial_prompt_content: data.prompt_text });
+        }
+      })
+      .catch((error: any) => {
+        if (cancelled) return;
+        setPromptPreview(null);
+        setPreviewError(error?.response?.data?.detail || '无法自动识别提示词');
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [watchedEndpointId, watchedBaselineId, watchedFieldPath, creationMode, form]);
+
   const handleCreate = async () => {
     let values: any;
     try {
@@ -110,8 +153,10 @@ const OptimizationListPage: React.FC = () => {
         thinker_endpoint_id: values.thinker_endpoint_id || null,
         gate_policy_id: values.gate_policy_id || null,
         initial_prompt_name: values.initial_prompt_name,
-        initial_prompt_content: values.initial_prompt_content,
+        initial_prompt_content: values.initial_prompt_content || null,
+        prompt_field_path: values.prompt_field_path || null,
         max_iterations: values.max_iterations || null,
+        thinker_token_budget: values.thinker_token_budget ?? 200000,
       };
       if (creationMode === 'auto') {
         Object.assign(payload, {
@@ -132,6 +177,8 @@ const OptimizationListPage: React.FC = () => {
       message.success('优化任务已创建');
       setModalOpen(false);
       form.resetFields();
+      setPromptPreview(null);
+      setPreviewError(null);
       await loadCampaigns();
       navigate(`/optimizations/${created.id}`);
     } catch (error: any) {
@@ -374,17 +421,55 @@ const OptimizationListPage: React.FC = () => {
             <Input type="number" min={1} max={20} />
           </Form.Item>
           <Form.Item
-            name="initial_prompt_name"
-            label="初始提示词名称"
-            rules={[{ required: true, message: '请输入提示词名称' }]}
+            name="thinker_token_budget"
+            label="Thinker token 预算"
+            initialValue={200000}
+            extra="预算耗尽会自动停机，不会无限烧 token。默认 200000。"
           >
-            <Input placeholder="v0-base" />
+            <InputNumber min={1000} max={5000000} step={10000} style={{ width: '100%' }} />
+          </Form.Item>
+          {previewLoading && (
+            <Alert type="info" showIcon icon={<LoadingOutlined />} message="正在识别提示词…" style={{ marginBottom: 12 }} />
+          )}
+          {previewError && (
+            <Alert
+              type="warning"
+              showIcon
+              message="未能自动识别提示词"
+              description={previewError}
+              style={{ marginBottom: 12 }}
+            />
+          )}
+          {promptPreview?.prompt_text && (
+            <Alert
+              type="success"
+              showIcon
+              message={`已自动识别提示词（字段 ${promptPreview.field_path || '-'}），可直接修改下方正文`}
+              style={{ marginBottom: 12 }}
+            />
+          )}
+          {promptPreview?.already_injected && (
+            <Alert
+              type="info"
+              showIcon
+              message="接口模板已包含 {{__prompt__}}，请填写初始提示词正文"
+              style={{ marginBottom: 12 }}
+            />
+          )}
+          <Form.Item
+            name="prompt_field_path"
+            label="提示词字段路径（可选）"
+            extra="自动识别失败时填写，例如 messages.0.content 或 system_prompt。"
+          >
+            <Input placeholder="messages.0.content" />
+          </Form.Item>
+          <Form.Item name="initial_prompt_name" label="初始提示词名称（可选）">
+            <Input placeholder="留空则自动生成" />
           </Form.Item>
           <Form.Item
             name="initial_prompt_content"
             label="初始提示词正文"
-            rules={[{ required: true, message: '请输入提示词正文' }]}
-            extra="正文会通过 {{__prompt__}} 注入请求模板，不要在这里写请求 JSON 结构。"
+            extra="留空则从被测接口/baseline 自动抽取。正文会通过 {{__prompt__}} 注入请求模板，不要写请求 JSON 结构。"
           >
             <TextArea rows={6} placeholder="你是……" />
           </Form.Item>
