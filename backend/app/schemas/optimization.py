@@ -137,6 +137,24 @@ class OptimizationCampaignCreate(BaseModel):
         return self
 
 
+class OptimizationCampaignUpdate(BaseModel):
+    """任务编辑：只允许改不影响口径冻结的配置项。"""
+
+    name: Optional[str] = None
+    description: Optional[str] = None
+    thinker_llm_config_id: Optional[int] = None
+    thinker_endpoint_id: Optional[int] = None
+    gate_policy_id: Optional[int] = None
+    max_iterations: Optional[int] = None
+    thinker_token_budget: Optional[int] = Field(default=None, ge=1000, le=5000000)
+
+    @model_validator(mode="after")
+    def name_not_blank(self):
+        if self.name is not None and not self.name.strip():
+            raise ValueError("name 不能为空")
+        return self
+
+
 class PromptPreviewRequest(BaseModel):
     subject_endpoint_id: int
     dev_baseline_eval_id: Optional[int] = None
@@ -225,9 +243,11 @@ class DatasetRowAnnotationResponse(BaseModel):
     annotation_version_id: Optional[int] = None
     expected_answer: Optional[str] = None
     rationale: Optional[str] = None
+    segments: Optional[List[Dict[str, Any]]] = None
     status: str
     source: str
     confidence: Optional[float] = None
+    calibre_fingerprint: Optional[str] = None
     created_at: datetime
     updated_at: Optional[datetime] = None
 
@@ -274,6 +294,9 @@ class CampaignDetailResponse(BaseModel):
 
 class IterateRequest(BaseModel):
     use_thinker: bool = True
+    # False 时只生成/登记补丁（PATCH_READY），不创建评测任务；
+    # 人工确认补丁合理后，再调 evaluate 接口启动评测。
+    run_eval: bool = True
     diagnosis_json: Optional[Dict[str, Any]] = None
     hypothesis_json: Optional[Dict[str, Any]] = None
     annotation_candidates_json: Optional[List[Dict[str, Any]]] = None
@@ -296,11 +319,22 @@ class RollbackRequest(BaseModel):
     reason: Optional[str] = None
 
 
+class AnnotationWorkbenchResponse(BaseModel):
+    """标注工作台行列表：筛选在服务端生效，total 为筛选后总数。"""
+
+    total: int
+    page: int
+    page_size: int
+    items: List[Dict[str, Any]] = []
+
+
 class AnnotationConfirmRequest(BaseModel):
     iteration_id: int
     # 新命名：语义是 dataset_row_id；annotation_ids 仅为旧客户端兼容
     row_ids: Optional[List[int]] = None
     annotation_ids: Optional[List[int]] = None
+    # F2 防护：批量确认模型建议必须显式声明已完成逐条人工复核
+    review: bool = False
 
     @model_validator(mode="after")
     def resolve_row_ids(self):
@@ -315,11 +349,19 @@ class AnnotationUpsertItem(BaseModel):
     row_id: int
     expected_answer: str = ""
     rationale: str = ""
+    # 分段校正：模型输出含多个事项时只校正其中部分
+    # [{target: 输出的哪个部分, expected_answer: 该部分正确答案, rationale: 校正理由}]
+    segments: Optional[List[Dict[str, Any]]] = None
     status: Literal["candidate", "confirmed", "rejected"] = "candidate"
     source: Literal["human", "model"] = "human"
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class AnnotationUpsertRequest(BaseModel):
-    iteration_id: int
+    # iteration_id 为空表示 campaign 级先行标注（baseline 失败用例，无需先开迭代）；
+    # 提供时为迭代内标注工作台保存，走原有链路。
+    iteration_id: Optional[int] = None
     items: List[AnnotationUpsertItem] = Field(default_factory=list)
+    # F2 防护：source=model 且 status=confirmed 的条目必须显式声明已逐条人工复核，
+    # 否则拒绝——模型建议只能先落候选（待复核），不允许直通确认。
+    review: bool = False

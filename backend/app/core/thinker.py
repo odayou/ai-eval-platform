@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.endpoint_eval import extract_eval_fields, invoke_endpoint, parse_json_loose
+from app.core.eval_focus import attribute_row_failure, calibre_fingerprint, resolve_eval_focus
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,15 @@ THINKER_SYSTEM_PROMPT = """你是提示词优化助手。只输出严格 JSON �
 字段必须为 diagnosis / hypothesis / annotation_candidates / prompt_patch / confidence / rationale。
 diagnosis.evidence_row_ids 与 annotation_candidates[].row_id 必须来自输入中的 dev 样本。
 prompt_patch.type 只能是 replace_text 或 full_rewrite；replace_text 的 old_text 必须在当前提示词正文中唯一出现。
+context.failure_overview 是全量失败分布（总数、分片通过率、指标均值、错误类型）；failed_rows 是按轮次轮转的明细子集，回归行排在最前。
+补丁必须兼顾全量失败结构，不能只修复明细子集；优先消除 regression_row_ids 标记的回归。
+confirmed_annotations[].segments 表示人工只校正该输出中对应部分（target 指明是哪个事项/片段）：
+此时 expected_answer 可能不完整，补丁应聚焦导致这些部分出错的指令，而不是重写全部输出。
+evaluation_focus.target_fields 是评测配置声明的关注字段：诊断、标注建议与 prompt_patch
+只针对这些字段的指令；非关注字段（即使输出有瑕疵）不得成为补丁动机。
+confirmed_annotations[].failure_attribution 为 judge 时，该行是 Judge 主观判败：
+其 expected_answer/rationale 是人工期望表现说明，不是唯一正确答案；
+补丁应引导输出符合该表现，不要按精确匹配目标处理。
 不要输出 holdout 相关内容，也不要尝试发布提示词。"""
 
 
@@ -158,6 +168,130 @@ def apply_prompt_patch(current_prompt: str, patch: PromptPatchArtifact) -> str:
     return patch.new_text
 
 
+def collect_regression_row_ids(
+    db: Session,
+    baseline_task_id: int,
+    candidate_task_id: Optional[int],
+    limit: int = 20,
+) -> List[int]:
+    """候选评测失败、baseline 通过的数据行 = 本轮提示词引入的回归。
+
+    供 Thinker 上下文与失败轮次反思共用：让下一轮优先看到
+    “上一版提示词修好又搞坏”的样本，而不是继续盯着同一批失败行。
+    """
+
+    from app.models.evaluation import EvalRowResult
+
+    if candidate_task_id is None:
+        return []
+    baseline_pass_ids = {
+        dataset_row_id
+        for dataset_row_id, is_pass in db.query(
+            EvalRowResult.dataset_row_id, EvalRowResult.is_pass
+        )
+        .filter(EvalRowResult.eval_task_id == baseline_task_id)
+        .all()
+        if is_pass and dataset_row_id is not None
+    }
+    if not baseline_pass_ids:
+        return []
+    candidate_failed = (
+        db.query(EvalRowResult)
+        .filter(EvalRowResult.eval_task_id == candidate_task_id)
+        .filter(
+            (EvalRowResult.is_pass.is_(False)) | (EvalRowResult.error.isnot(None))
+        )
+        .order_by(EvalRowResult.row_index)
+        .all()
+    )
+    regression: List[int] = []
+    seen: set[int] = set()
+    for row in candidate_failed:
+        row_id = row.dataset_row_id
+        if row_id is None or row_id not in baseline_pass_ids or row_id in seen:
+            continue
+        seen.add(row_id)
+        regression.append(int(row_id))
+        if len(regression) >= max(1, limit):
+            break
+    return regression
+
+
+def _numeric(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _failure_overview(
+    baseline_rows: List[Any],
+    failed_rows: List[Any],
+    slice_field: Optional[str],
+) -> Dict[str, Any]:
+    """基于全量失败行聚合的分布摘要：Thinker 只见明细子集，但知道整体结构。
+
+    聚合结果只占几百 token，不受 max_thinker_rows 截断影响。
+    """
+
+    failed_ids = {row.dataset_row_id for row in failed_rows}
+    field = str(slice_field or "").strip()
+
+    by_slice: Dict[str, Dict[str, Any]] = {}
+    if field:
+        buckets: Dict[str, Dict[str, int]] = {}
+        for row in baseline_rows:
+            snapshot = row.input_snapshot if isinstance(row.input_snapshot, dict) else {}
+            raw_value = snapshot.get(field)
+            key = str(raw_value) if raw_value not in (None, "") else "__missing__"
+            info = buckets.setdefault(key, {"total": 0, "failed": 0})
+            info["total"] += 1
+            if row.dataset_row_id in failed_ids:
+                info["failed"] += 1
+        by_slice = {
+            key: {
+                "total": info["total"],
+                "failed": info["failed"],
+                "pass_rate": round(
+                    (info["total"] - info["failed"]) / info["total"], 4
+                ),
+            }
+            for key, info in sorted(buckets.items())
+        }
+
+    metric_values: Dict[str, List[float]] = {}
+    for row in failed_rows:
+        scores = row.metric_scores if isinstance(row.metric_scores, dict) else {}
+        for name, value in scores.items():
+            number = _numeric(value)
+            if number is not None:
+                metric_values.setdefault(str(name), []).append(number)
+    failed_metric_means = {
+        name: round(sum(values) / len(values), 4)
+        for name, values in metric_values.items()
+    }
+
+    error_counts: Dict[str, int] = {}
+    for row in failed_rows:
+        if row.error:
+            key = str(row.error)[:80]
+            error_counts[key] = error_counts.get(key, 0) + 1
+    error_top = [
+        {"error": key, "count": count}
+        for key, count in sorted(error_counts.items(), key=lambda item: -item[1])[:5]
+    ]
+
+    return {
+        "total_rows": len(baseline_rows),
+        "total_failed": len(failed_rows),
+        "by_slice": by_slice,
+        "failed_metric_means": failed_metric_means,
+        "error_top": error_top,
+    }
+
+
 def build_thinker_payload(
     db: Session,
     baseline_task: Any,
@@ -165,22 +299,75 @@ def build_thinker_payload(
     previous_iterations: List[Any],
     max_rows: int,
     max_context_chars: int,
+    slice_field: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """汇总 dev baseline 失败样本与 dev 已确认标注；holdout 不进入上下文。"""
+    """汇总 dev baseline 失败样本与 dev 已确认标注；holdout 不进入上下文。
+
+    失败样本三个来源策略（防止每轮盯着同一批 30 条）：
+    1. 上一轮候选评测引入的回归行（baseline 通过、候选失败）优先；
+    2. baseline 失败行按轮次 offset 轮转，多轮逐步覆盖全部失败样本；
+    3. 全量失败分布摘要（分片通过率、指标均值、错误类型）始终提供，
+       明细受 max_thinker_rows 截断时 Thinker 仍知道整体失败结构。
+    """
 
     from app.models.evaluation import EvalRowResult
 
     row_budget = max(1, int(max_rows))
-    failed_rows = (
+    all_failed_rows = (
         db.query(EvalRowResult)
         .filter(EvalRowResult.eval_task_id == baseline_task.id)
         .filter(
             (EvalRowResult.is_pass.is_(False)) | (EvalRowResult.error.isnot(None))
         )
         .order_by(EvalRowResult.row_index)
-        .limit(row_budget)
         .all()
     )
+    total_failed = len(all_failed_rows)
+    # 失败归因：随确认标注下发，Thinker 按"期望表现"语义消费 judge 行标注
+    failure_attribution = {
+        int(row.dataset_row_id): attribute_row_failure(baseline_task, row)["category"]
+        for row in all_failed_rows
+    }
+
+    last_candidate_task_id = None
+    if previous_iterations:
+        last_candidate_task_id = getattr(previous_iterations[-1], "eval_task_id", None)
+    # 回归行最多占明细预算的一半，保证 baseline 失败样本仍有机会进入上下文
+    regression_limit = max(1, row_budget // 2)
+    regression_row_ids = collect_regression_row_ids(
+        db, baseline_task.id, last_candidate_task_id, limit=regression_limit
+    )
+    regression_rows: List[Any] = []
+    if regression_row_ids and last_candidate_task_id:
+        regression_rows = (
+            db.query(EvalRowResult)
+            .filter(EvalRowResult.eval_task_id == last_candidate_task_id)
+            .filter(EvalRowResult.dataset_row_id.in_(regression_row_ids))
+            .order_by(EvalRowResult.row_index)
+            .all()
+        )
+
+    iteration_no = len(previous_iterations) + 1
+    rotation_offset = 0
+    if total_failed > row_budget:
+        # 每轮窗口前移一个 row_budget，轮空后从头再来；多轮覆盖全部失败样本
+        rotation_offset = ((iteration_no - 1) * row_budget) % total_failed
+        rotated = all_failed_rows[rotation_offset:] + all_failed_rows[:rotation_offset]
+    else:
+        rotated = list(all_failed_rows)
+
+    regression_keys = {row.dataset_row_id for row in regression_rows}
+    selected = list(regression_rows) + [
+        row for row in rotated if row.dataset_row_id not in regression_keys
+    ]
+    failed_rows = selected[:row_budget]
+
+    baseline_rows = (
+        db.query(EvalRowResult)
+        .filter(EvalRowResult.eval_task_id == baseline_task.id)
+        .all()
+    )
+    overview = _failure_overview(baseline_rows, all_failed_rows, slice_field)
 
     dev_row_ids = {
         int(value)
@@ -212,8 +399,10 @@ def build_thinker_payload(
                     "row_id": row_id,
                     "expected_answer": annotation.get("expected_answer") or "",
                     "rationale": annotation.get("rationale") or "",
+                    "segments": annotation.get("segments") or [],
                     "source": annotation.get("source") or "human",
                     "confidence": annotation.get("confidence"),
+                    "failure_attribution": failure_attribution.get(row_id),
                 }
             )
     # 独立标注表是确认标注的权威来源，历史 JSON 仅作兼容回退
@@ -229,18 +418,26 @@ def build_thinker_payload(
             )
             .all()
         )
+        # F4：口径指纹不一致的旧标注不进优化上下文（降级为待重新确认）
+        current_fingerprint = calibre_fingerprint(baseline_task)
         annotation_map = {item["row_id"]: item for item in confirmed_annotations}
         for record in persisted:
             row_id = int(record.dataset_row_id)
             if row_id not in dev_row_ids:
+                continue
+            record_fingerprint = getattr(record, "calibre_fingerprint", None)
+            if record_fingerprint and record_fingerprint != current_fingerprint:
                 continue
             annotation_map[row_id] = {
                 "iteration_no": getattr(record, "iteration_id", None),
                 "row_id": row_id,
                 "expected_answer": record.expected_answer or "",
                 "rationale": record.rationale or "",
+                # 分段校正：模型输出含多个事项时，人工只针对其中部分给出正确答案
+                "segments": record.segments or [],
                 "source": record.source or "human",
                 "confidence": record.confidence,
+                "failure_attribution": failure_attribution.get(row_id),
             }
         confirmed_annotations = list(annotation_map.values())
 
@@ -273,6 +470,21 @@ def build_thinker_payload(
             },
             "context": {
                 "dev_baseline_report_summary": baseline_task.summary_scores or {},
+                # 评测配置驱动的定向优化：只关注这些输出字段，其余字段瑕疵不驱动补丁
+                "evaluation_focus": resolve_eval_focus(baseline_task),
+                "failure_overview": {
+                    **overview,
+                    # shown_row_ids 在 _pack 内动态生成：明细被字符预算
+                    # 裁剪后，Thinker 看到的 ID 列表与实际明细保持一致
+                    "shown_row_ids": [row["dataset_row_id"] for row in rows],
+                    "shown_count": len(rows),
+                    "regression_row_ids": regression_row_ids,
+                    "rotation": {
+                        "iteration_no": iteration_no,
+                        "window_offset_rows": rotation_offset,
+                        "total_failed": total_failed,
+                    },
+                },
                 "failed_rows": rows,
                 "confirmed_annotations": annotations,
                 "current_prompt": current_prompt,

@@ -8,11 +8,17 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.evaluation import _launch_evaluation
 from app.core.database import get_db
+from app.core.eval_focus import (
+    attribute_row_failure,
+    calibre_fingerprint,
+    resolve_eval_focus,
+)
+from app.core.optimization_cost import estimate_campaign_cost
 from app.core.optimization_gate import compute_report_stats, evaluate_gate
 from app.core.optimization_orchestrator import is_running, start_auto_loop
 from app.core.prompt_extraction import PromptExtractionError, extract_prompt_from_config
@@ -23,6 +29,7 @@ from app.core.thinker import (
     ThinkerBudgetExceeded,
     apply_prompt_patch,
     build_thinker_payload,
+    collect_regression_row_ids,
     think_with_retry,
 )
 from app.models.dataset import Dataset, DatasetRow
@@ -39,10 +46,12 @@ from app.models.optimization import (
     OptimizationIteration,
     PromptVersion,
 )
+from app.schemas.evaluation import EvalRowResultResponse
 from app.schemas.optimization import (
     AnnotationConfirmRequest,
     AnnotationUpsertRequest,
     AnnotationVersionResponse,
+    AnnotationWorkbenchResponse,
     AuditLogResponse,
     CampaignDetailResponse,
     DatasetRowAnnotationResponse,
@@ -53,6 +62,7 @@ from app.schemas.optimization import (
     IterateRequest,
     OptimizationCampaignBrief,
     OptimizationCampaignCreate,
+    OptimizationCampaignUpdate,
     OptimizationIterationBrief,
     PromptPreviewRequest,
     PromptPreviewResponse,
@@ -106,35 +116,41 @@ def _upsert_annotation_rows(
     db: Session,
     dataset_id: int,
     campaign: OptimizationCampaign,
-    iteration: OptimizationIteration,
+    iteration: Optional[OptimizationIteration],
     items: List[dict[str, Any]],
+    fingerprint: str = "",
 ) -> List[DatasetRowAnnotation]:
     rows: List[DatasetRowAnnotation] = []
     now = datetime.now(timezone.utc)
     for value in items:
         row_id = int(value["row_id"])
-        annotation = (
-            db.query(DatasetRowAnnotation)
-            .filter(
-                DatasetRowAnnotation.campaign_id == campaign.id,
-                DatasetRowAnnotation.iteration_id == iteration.id,
-                DatasetRowAnnotation.dataset_row_id == row_id,
-            )
-            .first()
+        query = db.query(DatasetRowAnnotation).filter(
+            DatasetRowAnnotation.campaign_id == campaign.id,
+            DatasetRowAnnotation.dataset_row_id == row_id,
         )
+        # iteration 为 None 表示 baseline 失败用例的先行标注（campaign 级权威层）
+        if iteration is None:
+            query = query.filter(DatasetRowAnnotation.iteration_id.is_(None))
+        else:
+            query = query.filter(DatasetRowAnnotation.iteration_id == iteration.id)
+        annotation = query.first()
         if annotation is None:
             annotation = DatasetRowAnnotation(
                 campaign_id=campaign.id,
-                iteration_id=iteration.id,
+                iteration_id=iteration.id if iteration is not None else None,
                 dataset_id=dataset_id,
                 dataset_row_id=row_id,
             )
             db.add(annotation)
         annotation.expected_answer = value.get("expected_answer") or ""
         annotation.rationale = value.get("rationale") or ""
+        annotation.segments = value.get("segments") or []
         annotation.status = str(value.get("status") or "candidate")
         annotation.source = str(value.get("source") or "human")
         annotation.confidence = value.get("confidence")
+        # 口径指纹：保存时打上当前 baseline 口径标识，消费侧比对降级
+        if fingerprint:
+            annotation.calibre_fingerprint = fingerprint
         annotation.updated_at = now
         rows.append(annotation)
     db.flush()
@@ -144,14 +160,22 @@ def _upsert_annotation_rows(
 def _sync_annotation_version(
     db: Session,
     campaign: OptimizationCampaign,
-    iteration: OptimizationIteration,
+    iteration: Optional[OptimizationIteration],
     note: Optional[str] = None,
 ) -> AnnotationVersion:
+    if iteration is None:
+        iter_filter = DatasetRowAnnotation.iteration_id.is_(None)
+        default_name = "campaign-pre-annotations"
+        default_note = "baseline 失败用例先行标注"
+    else:
+        iter_filter = DatasetRowAnnotation.iteration_id == iteration.id
+        default_name = f"iter-{iteration.iteration_no}-annotations"
+        default_note = f"迭代 {iteration.iteration_no} 人工确认标注"
     all_rows = (
         db.query(DatasetRowAnnotation)
         .filter(
             DatasetRowAnnotation.campaign_id == campaign.id,
-            DatasetRowAnnotation.iteration_id == iteration.id,
+            iter_filter,
         )
         .all()
     )
@@ -160,20 +184,22 @@ def _sync_annotation_version(
         db.query(AnnotationVersion)
         .filter(
             AnnotationVersion.campaign_id == campaign.id,
-            AnnotationVersion.iteration_id == iteration.id,
+            AnnotationVersion.iteration_id.is_(None)
+            if iteration is None
+            else AnnotationVersion.iteration_id == iteration.id,
         )
         .first()
     )
     if version is None:
         version = AnnotationVersion(
             campaign_id=campaign.id,
-            iteration_id=iteration.id,
-            version=f"iter-{iteration.iteration_no}-annotations",
+            iteration_id=iteration.id if iteration is not None else None,
+            version=default_name,
         )
         db.add(version)
     version.annotation_ids = confirmed_ids
     version.annotation_count = len(confirmed_ids)
-    version.note = note or f"迭代 {iteration.iteration_no} 人工确认标注"
+    version.note = note or default_note
     db.flush()
 
     for row in all_rows:
@@ -211,6 +237,207 @@ def _validate_baseline(task: EvalTask) -> None:
         raise HTTPException(status_code=422, detail="baseline 缺少场景快照，请先补齐或重跑 baseline")
     if task.evaluation_mode != "endpoint":
         raise HTTPException(status_code=422, detail="baseline 必须是接口实时评测")
+
+
+def _annotation_readiness(db: Session, campaign: OptimizationCampaign) -> Dict[str, Any]:
+    """标注独立启动的就绪门禁：
+
+    1. baseline 版本选定：campaign 已绑定 dev baseline 且有当前提示词版本；
+    2. 用例结果可查：baseline 完成、口径合法，且每条 dev 用例都有执行结果
+       （含明确失败 is_pass=False / error 非空的用例——它们同样是 EvalRowResult 记录）。
+    """
+    blockers: List[str] = []
+    baseline: Optional[EvalTask] = None
+
+    if campaign.dev_baseline_eval_id is None:
+        blockers.append("尚未选定 dev baseline")
+    elif campaign.current_prompt_version_id is None:
+        blockers.append("尚未选定基线提示词版本")
+    else:
+        baseline = (
+            db.query(EvalTask)
+            .filter(EvalTask.id == campaign.dev_baseline_eval_id)
+            .first()
+        )
+        if baseline is None:
+            blockers.append("dev baseline 评测任务不存在")
+        else:
+            try:
+                _validate_baseline(baseline)
+            except HTTPException as exc:
+                blockers.append(f"baseline 未就绪：{exc.detail}")
+
+    dev_row_ids: List[int] = []
+    failed_rows = 0
+    failure_rows: List[EvalRowResult] = []
+    if baseline is not None and not blockers:
+        dev_row_ids = _task_row_ids(db, baseline)
+        result_row_ids = {
+            int(row[0])
+            for row in db.query(EvalRowResult.dataset_row_id).filter(
+                EvalRowResult.eval_task_id == baseline.id
+            )
+        }
+        missing = sorted(set(int(value) for value in dev_row_ids) - result_row_ids)
+        if missing:
+            blockers.append(f"baseline 仍有 {len(missing)} 条用例无执行结果，暂不可标注")
+        failure_rows = (
+            db.query(EvalRowResult)
+            .filter(EvalRowResult.eval_task_id == baseline.id)
+            .filter((EvalRowResult.is_pass.is_(False)) | (EvalRowResult.error.isnot(None)))
+            .all()
+        )
+        failed_rows = len(failure_rows)
+
+    # 失败归因（F1）：标注任务下发前先区分执行错误/确定性失败/Judge 主观判败，
+    # 防止为主观判定补写伪确定答案
+    attribution_counts: Dict[str, int] = {}
+    attribution_rows: Dict[str, Dict[str, Any]] = {}
+    if baseline is not None:
+        for record in failure_rows:
+            result = attribute_row_failure(baseline, record)
+            attribution_rows[str(record.dataset_row_id)] = result
+            attribution_counts[result["category"]] = attribution_counts.get(result["category"], 0) + 1
+
+    pre_rows = (
+        db.query(DatasetRowAnnotation)
+        .filter(
+            DatasetRowAnnotation.campaign_id == campaign.id,
+            DatasetRowAnnotation.iteration_id.is_(None),
+        )
+        .all()
+    )
+    pre_stats: Dict[str, int] = {"candidate": 0, "confirmed": 0, "rejected": 0}
+    for row in pre_rows:
+        pre_stats[row.status] = pre_stats.get(row.status, 0) + 1
+
+    return {
+        "ready": not blockers,
+        "blockers": blockers,
+        "dev_baseline_eval_id": campaign.dev_baseline_eval_id,
+        "baseline_status": baseline.status if baseline is not None else None,
+        "dev_row_total": len(dev_row_ids),
+        "failed_rows": failed_rows,
+        "evaluation_focus": resolve_eval_focus(baseline) if baseline is not None else None,
+        # 当前口径指纹：标注保存时写入，消费侧（工作台/Thinker）比对不一致则降级
+        "calibre_fingerprint": calibre_fingerprint(baseline) if baseline is not None else None,
+        # 失败归因：rows 按行给出类别与提示；counts 为汇总
+        "failure_attribution": {
+            "counts": attribution_counts,
+            "rows": attribution_rows,
+        },
+        "pre_annotations": {
+            "total": len(pre_rows),
+            "candidate": pre_stats.get("candidate", 0),
+            "confirmed": pre_stats.get("confirmed", 0),
+            "rejected": pre_stats.get("rejected", 0),
+        },
+    }
+
+
+@router.get("/campaigns/{campaign_id}/annotation-readiness")
+def get_annotation_readiness(campaign_id: int, db: Session = Depends(get_db)):
+    """查询标注独立启动的就绪状态，供标注人员判断是否可以提前介入。"""
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+    return _annotation_readiness(db, campaign)
+
+
+@router.get(
+    "/campaigns/{campaign_id}/annotation-rows",
+    response_model=AnnotationWorkbenchResponse,
+)
+def get_annotation_workbench_rows(
+    campaign_id: int,
+    iteration_id: Optional[int] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    result: str = Query("all"),
+    attribution: str = Query("all"),
+    annotation_status: str = Query("all"),
+    db: Session = Depends(get_db),
+):
+    """标注工作台数据源：结果/归因/标注状态筛选全部在服务端生效并分页。
+
+    total 即筛选后的总行数，与页内数据同口径；只查 dev baseline 的行，
+    holdout 明细不会出现在这里。
+    """
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+    dev_baseline = _get_or_404(db, EvalTask, campaign.dev_baseline_eval_id, "Dev baseline")
+
+    query = db.query(EvalRowResult).filter(EvalRowResult.eval_task_id == dev_baseline.id)
+    if result == "error":
+        query = query.filter(EvalRowResult.error.isnot(None))
+    elif result == "failed":
+        query = query.filter(EvalRowResult.error.is_(None), EvalRowResult.is_pass.is_(False))
+    elif result == "passed":
+        query = query.filter(EvalRowResult.error.is_(None), EvalRowResult.is_pass.is_(True))
+    rows = query.order_by(EvalRowResult.row_index).all()
+
+    iteration: Optional[OptimizationIteration] = None
+    if iteration_id is not None:
+        iteration = _get_iteration(campaign_id, iteration_id, db)
+
+    # 标注状态合并（与前端工作台一致的优先级）：
+    # 迭代确认 JSON > 持久化标注（迭代内优先，其次 campaign 级） > 迭代候选 JSON > pending
+    candidates_map: Dict[int, dict] = {}
+    confirmed_map: Dict[int, dict] = {}
+    if iteration is not None:
+        for item in iteration.annotation_candidates_json or []:
+            if isinstance(item, dict) and item.get("row_id") is not None:
+                candidates_map[int(item["row_id"])] = item
+        for item in iteration.confirmed_annotations_json or []:
+            if isinstance(item, dict) and item.get("row_id") is not None:
+                confirmed_map[int(item["row_id"])] = item
+    annotations_map: Dict[int, DatasetRowAnnotation] = {}
+    for record in (
+        db.query(DatasetRowAnnotation)
+        .filter(DatasetRowAnnotation.campaign_id == campaign.id)
+        .order_by(DatasetRowAnnotation.id.asc())
+        .all()
+    ):
+        row_id = int(record.dataset_row_id)
+        if iteration is not None and record.iteration_id == iteration.id:
+            annotations_map[row_id] = record
+        else:
+            annotations_map.setdefault(row_id, record)
+
+    def _merged_status(row_id: int) -> str:
+        if row_id in confirmed_map:
+            return str(confirmed_map[row_id].get("status") or "confirmed")
+        record = annotations_map.get(row_id)
+        if record is not None and record.status:
+            return record.status
+        candidate = candidates_map.get(row_id)
+        if candidate is not None:
+            return str(candidate.get("status") or "candidate")
+        return "pending"
+
+    items: List[Dict[str, Any]] = []
+    matched = 0
+    offset = (page - 1) * page_size
+    for row in rows:
+        is_failed = bool(row.error) or row.is_pass is False
+        row_attribution = attribute_row_failure(dev_baseline, row) if is_failed else None
+        if attribution != "all":
+            if attribution == "none":
+                if row_attribution is not None:
+                    continue
+            elif (row_attribution or {}).get("category") != attribution:
+                continue
+        if annotation_status != "all" and _merged_status(int(row.dataset_row_id)) != annotation_status:
+            continue
+        matched += 1
+        if matched > offset and len(items) < page_size:
+            payload = EvalRowResultResponse.model_validate(row).model_dump(mode="json")
+            payload["attribution"] = row_attribution
+            items.append(payload)
+
+    return {
+        "total": matched,
+        "page": page,
+        "page_size": page_size,
+        "items": items,
+    }
 
 
 def _resolve_initial_prompt(
@@ -735,6 +962,65 @@ def create_campaign(payload: OptimizationCampaignCreate, db: Session = Depends(g
     return _campaign_brief(db, campaign)
 
 
+@router.put("/campaigns/{campaign_id}", response_model=OptimizationCampaignBrief)
+def update_campaign(campaign_id: int, payload: OptimizationCampaignUpdate, db: Session = Depends(get_db)):
+    """编辑任务配置；被测接口与 baseline 属于口径冻结项，不允许修改。"""
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if not updates:
+        raise HTTPException(status_code=422, detail="没有需要更新的字段")
+    if "name" in updates and not str(updates["name"]).strip():
+        raise HTTPException(status_code=422, detail="name 不能为空")
+    if "thinker_llm_config_id" in updates:
+        _get_or_404(db, LLMConfig, updates["thinker_llm_config_id"], "Thinker LLM config")
+    if "thinker_endpoint_id" in updates:
+        _get_or_404(db, EndpointTarget, updates["thinker_endpoint_id"], "Thinker endpoint")
+    if "gate_policy_id" in updates:
+        _get_or_404(db, GatePolicy, updates["gate_policy_id"], "Gate policy")
+    if "max_iterations" in updates:
+        if updates["max_iterations"] < 1:
+            raise HTTPException(status_code=422, detail="max_iterations 必须 >= 1")
+        if updates["max_iterations"] < campaign.current_iteration:
+            raise HTTPException(
+                status_code=422,
+                detail=f"max_iterations 不能小于已完成轮次 {campaign.current_iteration}",
+            )
+
+    for key, value in updates.items():
+        setattr(campaign, key, value)
+    _audit(
+        db,
+        "campaign.update",
+        "optimization_campaign",
+        campaign.id,
+        updates,
+        result_ref={"status": campaign.status},
+    )
+    db.commit()
+    db.refresh(campaign)
+    return _campaign_brief(db, campaign)
+
+
+@router.get("/campaigns/{campaign_id}/cost-estimate")
+def get_campaign_cost_estimate(campaign_id: int, db: Session = Depends(get_db)):
+    """执行前成本预估（只读，不启动任何评测/模型调用）。
+
+    返回剩余轮次下的最坏调用量、token 上界与耗时估算，以及已发生的实际消耗。
+    被测接口 token 优先取真实 usage，缺失时按字符粗估并标注口径。
+    """
+    campaign = (
+        db.query(OptimizationCampaign)
+        .options(selectinload(OptimizationCampaign.iterations))
+        .filter(OptimizationCampaign.id == campaign_id)
+        .first()
+    )
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    policy = _get_or_404(db, GatePolicy, campaign.gate_policy_id, "Gate policy")
+    return estimate_campaign_cost(db, campaign, policy, list(campaign.iterations))
+
+
 @router.get("/campaigns/{campaign_id}", response_model=CampaignDetailResponse)
 def get_campaign(campaign_id: int, db: Session = Depends(get_db)):
     campaign = (
@@ -944,6 +1230,7 @@ async def _create_iteration(
             previous,
             policy.max_thinker_rows,
             policy.max_context_chars,
+            slice_field=policy.slice_field,
         )
         try:
             output, thinker_raw = await think_with_retry(
@@ -1007,6 +1294,32 @@ async def _create_iteration(
     db.flush()
 
     iteration.candidate_prompt_version_id = candidate_version.id
+
+    # run_eval=False：只生成补丁停在 PATCH_READY，人工确认后再启动评测
+    if not payload.run_eval:
+        iteration.status = "PATCH_READY"
+        campaign.current_iteration = iteration.iteration_no
+        if thinker_raw is not None:
+            diagnosis = diagnosis or {}
+            diagnosis["thinker_raw_preview"] = thinker_raw[:500]
+            iteration.diagnosis_json = diagnosis
+        _audit(
+            db,
+            "iteration.create",
+            "optimization_iteration",
+            iteration.id,
+            {
+                "campaign_id": campaign.id,
+                "use_thinker": payload.use_thinker,
+                "run_eval": False,
+            },
+            result_ref={"candidate_prompt_version_id": candidate_version.id},
+            idempotency_key=f"iteration:{campaign.id}:{iteration.iteration_no}",
+        )
+        db.commit()
+        db.refresh(iteration)
+        return _iteration_brief(db, iteration)
+
     task = _create_candidate_eval_task(
         db,
         campaign,
@@ -1051,6 +1364,55 @@ async def iterate_campaign(campaign_id: int, payload: IterateRequest, db: Sessio
 async def accept_prompt_patch(campaign_id: int, payload: IterateRequest, db: Session = Depends(get_db)):
     payload.use_thinker = False
     return await _create_iteration(campaign_id, payload, db)
+
+
+@router.post(
+    "/campaigns/{campaign_id}/iterations/{iteration_id}/evaluate",
+    response_model=OptimizationIterationBrief,
+)
+def start_iteration_evaluation(campaign_id: int, iteration_id: int, db: Session = Depends(get_db)):
+    """对 PATCH_READY 的迭代启动候选评测；补丁人工确认后才真正跑数据集。"""
+    iteration = _get_iteration(campaign_id, iteration_id, db)
+    if iteration.status != "PATCH_READY":
+        raise HTTPException(
+            status_code=422,
+            detail=f"仅 PATCH_READY 状态可启动评测，当前状态为 {iteration.status}",
+        )
+    if iteration.eval_task_id:
+        raise HTTPException(status_code=409, detail="该迭代已有评测任务")
+
+    campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
+    candidate_version = _get_or_404(
+        db, PromptVersion, iteration.candidate_prompt_version_id, "Candidate prompt version"
+    )
+    dev_baseline = _get_or_404(db, EvalTask, campaign.dev_baseline_eval_id, "Dev baseline")
+    _validate_baseline(dev_baseline)
+    dev_row_ids = sorted(_task_row_ids(db, dev_baseline))
+
+    task = _create_candidate_eval_task(
+        db,
+        campaign,
+        iteration,
+        candidate_version,
+        dev_baseline,
+        dev_row_ids,
+        "dev",
+    )
+    iteration.eval_task_id = task.id
+    iteration.status = "EVAL_RUNNING"
+    campaign.status = "EVALUATING"
+    _audit(
+        db,
+        "iteration.evaluate",
+        "optimization_iteration",
+        iteration.id,
+        {"campaign_id": campaign.id},
+        result_ref={"eval_task_id": task.id},
+    )
+    db.commit()
+    _launch_evaluation(task.id)
+    db.refresh(iteration)
+    return _iteration_brief(db, iteration)
 
 
 @router.get(
@@ -1495,6 +1857,11 @@ def decide_iteration(
         "failed_checks": failed_checks,
         "hypothesis": (iteration.hypothesis_json or {}).get("statement"),
         "candidate_prompt_version_id": iteration.candidate_prompt_version_id,
+        # 回归行 = baseline 通过但本轮候选失败：下一轮 Thinker 优先处理，
+        # 避免多轮只盯同一批失败样本而看不见新引入的问题。
+        "regression_row_ids": collect_regression_row_ids(
+            db, campaign.dev_baseline_eval_id, iteration.eval_task_id, limit=20
+        ),
     }
     if decision == "accept":
         campaign.status = "ACCEPTED"
@@ -1657,12 +2024,28 @@ def confirm_annotations(
     if requested - dev_row_ids:
         raise HTTPException(status_code=422, detail="不能确认非 dev 数据集行的标注")
 
+    # F2 防护：批量确认模型建议必须显式声明已完成逐条人工复核，
+    # 否则一律拒绝——模型建议不允许直通 confirmed。
+    if not payload.review:
+        raise HTTPException(
+            status_code=422,
+            detail="批量确认模型标注建议已被拒绝：请先逐条人工复核。"
+            "未复核的建议应保存为候选（待复核），复核通过的再显式传 review=true 确认",
+        )
+
     confirmed = [item for item in candidates if int(item.get("row_id")) in requested]
     for item in confirmed:
         item["status"] = "confirmed"
         item.setdefault("source", "model")
     iteration.confirmed_annotations_json = confirmed
-    _upsert_annotation_rows(db, dev_baseline.dataset_id, campaign, iteration, confirmed)
+    _upsert_annotation_rows(
+        db,
+        dev_baseline.dataset_id,
+        campaign,
+        iteration,
+        confirmed,
+        fingerprint=calibre_fingerprint(dev_baseline),
+    )
     version = _sync_annotation_version(db, campaign, iteration)
     _audit(
         db,
@@ -1688,9 +2071,12 @@ def save_annotations(
     payload: AnnotationUpsertRequest,
     db: Session = Depends(get_db),
 ):
-    """逐条保存标注工作台结果；不回写原始数据集行。"""
+    """逐条保存标注工作台结果；不回写原始数据集行。
 
-    iteration = _get_iteration(campaign_id, payload.iteration_id, db)
+    iteration_id 为空时进入先行标注链路：campaign 级标注（iteration_id=NULL），
+    前置条件由 annotation-readiness 门禁保证（baseline 完成、全部用例有执行结果）。
+    """
+
     campaign = _get_or_404(db, OptimizationCampaign, campaign_id, "Campaign")
     dev_baseline = _get_or_404(db, EvalTask, campaign.dev_baseline_eval_id, "Dev baseline")
     dev_row_ids = set(_task_row_ids(db, dev_baseline))
@@ -1699,15 +2085,108 @@ def save_annotations(
     if invalid_rows:
         raise HTTPException(status_code=422, detail=f"不能标注非 dev 数据集行: {invalid_rows}")
 
+    # F2 防护：模型建议不允许直通 confirmed，除非显式声明已逐条人工复核
+    model_direct = [
+        item.row_id
+        for item in payload.items
+        if item.source == "model" and item.status == "confirmed" and not payload.review
+    ]
+    if model_direct:
+        raise HTTPException(
+            status_code=422,
+            detail=f"模型建议直通确认已被拒绝（行: {model_direct}）："
+            "请先保存为候选（待复核），人工逐条复核后再确认；"
+            "如确已完成逐条复核，请显式传 review=true",
+        )
+
+    fingerprint = calibre_fingerprint(dev_baseline)
+
+    # 非确定性适配：Judge 主观判败的行以"期望表现说明"为标注形式，
+    # 必须附 rationale；不允许只填唯一正确答案
+    failed_records = (
+        db.query(EvalRowResult)
+        .filter(EvalRowResult.eval_task_id == dev_baseline.id)
+        .filter((EvalRowResult.is_pass.is_(False)) | (EvalRowResult.error.isnot(None)))
+        .all()
+    )
+    judge_row_ids = {
+        int(record.dataset_row_id)
+        for record in failed_records
+        if attribute_row_failure(dev_baseline, record)["category"] == "judge"
+    }
+    if judge_row_ids:
+        missing_rationale = [
+            item.row_id
+            for item in payload.items
+            if item.row_id in judge_row_ids
+            and item.status != "rejected"
+            and not (item.rationale or "").strip()
+        ]
+        if missing_rationale:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Judge 主观判败的行（{sorted(missing_rationale)}）必须填写期望表现说明（rationale），"
+                "不要只填唯一正确答案",
+            )
+
+    iteration: Optional[OptimizationIteration] = None
+    if payload.iteration_id is not None:
+        iteration = _get_iteration(campaign_id, payload.iteration_id, db)
+    else:
+        readiness = _annotation_readiness(db, campaign)
+        if not readiness["ready"]:
+            raise HTTPException(
+                status_code=422,
+                detail="标注尚未就绪: " + "; ".join(readiness["blockers"]),
+            )
+
     def _upsert(items: list[dict[str, Any]], value: dict[str, Any]) -> list[dict[str, Any]]:
         row_id = value["row_id"]
         remaining = [item for item in items if int(item.get("row_id")) != row_id]
         remaining.append(value)
         return sorted(remaining, key=lambda item: int(item.get("row_id") or 0))
 
+    now = datetime.now(timezone.utc).isoformat()
+
+    if iteration is None:
+        # campaign 级先行标注：只写独立标注表，不挂迭代 JSON 快照；
+        # Thinker 上下文以该表 confirmed 记录为权威来源（build_thinker_payload）。
+        _upsert_annotation_rows(
+            db,
+            dev_baseline.dataset_id,
+            campaign,
+            None,
+            [item.model_dump() for item in payload.items],
+            fingerprint=fingerprint,
+        )
+        version = _sync_annotation_version(
+            db,
+            campaign,
+            None,
+            note="baseline 失败用例先行标注工作台保存",
+        )
+        _audit(
+            db,
+            "annotation.pre_save",
+            "optimization_campaign",
+            campaign.id,
+            {"items": [item.row_id for item in payload.items]},
+            result_ref={
+                "annotation_version_id": version.id,
+                "dev_baseline_eval_id": dev_baseline.id,
+            },
+            idempotency_key=f"annotation-pre-save:{campaign.id}:{_digest(payload.model_dump())}",
+        )
+        db.commit()
+        return {
+            "iteration_id": None,
+            "saved_count": len(payload.items),
+            "annotation_version_id": version.id,
+            "mode": "pre_annotation",
+        }
+
     candidates = [dict(item) for item in iteration.annotation_candidates_json or []]
     confirmed = [dict(item) for item in iteration.confirmed_annotations_json or []]
-    now = datetime.now(timezone.utc).isoformat()
 
     for item in payload.items:
         value = item.model_dump()
@@ -1726,6 +2205,7 @@ def save_annotations(
         campaign,
         iteration,
         [item.model_dump() for item in payload.items],
+        fingerprint=fingerprint,
     )
     version = _sync_annotation_version(
         db,

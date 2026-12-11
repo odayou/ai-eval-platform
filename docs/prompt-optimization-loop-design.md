@@ -12,6 +12,7 @@
 > - 自动多轮已落地为后台编排线程；**门禁通过后停机等人工发布，不会自动发布**。
 > - 新增 token 硬预算、调用次数上限、轮次上限三重成本闸；预算耗尽置 `BUDGET_EXHAUSTED` 并停机。
 > - 反思 `reflection_json` 自动生成并进入下一轮 Thinker 上下文，零额外模型调用。
+> - Thinker 失败样本采样不再每轮固定同一批：明细按轮次轮转（多轮覆盖全部失败样本），上一轮候选评测引入的回归行优先，另附全量失败分布摘要；反思同时记录回归行 ID。
 > - 小样本（dev < 20）禁止自动发布，为平台硬约束，不受 `GatePolicy` 调低 `min_sample_size` 影响。
 
 > 使用方式见 [prompt-optimization-usage-guide.md](prompt-optimization-usage-guide.md)。本文件描述设计与实现口径，以当前代码为准。
@@ -233,6 +234,8 @@ campaign 内部使用的注入版模板（由平台自动生成，接口存档�
 - **可自动**：分析、改写、复测、门禁、失败后进入下一轮、反思记录。
 - **必须人工**：发布、回滚。
 - **硬闸**：轮次上限、调用次数上限、token 预算；任一命中立即停机并审计，不依赖模型自觉。
+- **执行前可见**：`GET .../cost-estimate` 只读预估剩余轮次下的最坏调用量、token 上界与耗时，用户开始执行前即可判断成本是否可接受。
+- **如实边界**：`thinker_token_budget` 硬闸只覆盖 Thinker 推理，不覆盖被测接口与 Judge 的评测调用；后者靠 `max_iterations` 间接约束，且通常是成本大头。评测引擎已采集接口 `usage` 写入 `endpoint_trace`，使预估可按真实 token 计算，但预算闸未纳入这部分消耗。
 
 ---
 
@@ -266,6 +269,8 @@ Dataset / Endpoint / Eval / Report / Version / Audit
 | `Eval Task Controller` | 复制 baseline 口径、创建候选/validation/holdout 评测、等待状态推进 |
 | `Gate Evaluator` | 三层门禁判定、样本下限、自动发布许可 |
 | `Reflection Memory` | 失败轮次生成反思，下一轮 Thinker 读取 |
+| `Cost Estimator` | 只读预估剩余成本：样本数、最坏调用量、token 上界、耗时、已发生消耗；优先用真实 usage |
+| `Usage Collector` | 评测引擎从被测接口响应提取 token usage 写入 `endpoint_trace` |
 | `Publisher / Rollback` | 人工发布或回滚，切换接口指针并写发布历史 |
 
 ---
@@ -385,7 +390,7 @@ PENDING
 
 ### 步骤 2：失败分析
 
-只读 dev baseline 的失败样本、已确认标注和历史反思，生成 `diagnosis`。绝不读 holdout 明细。
+只读 dev baseline 的失败样本、已确认标注和历史反思，生成 `diagnosis`。绝不读 holdout 明细。失败样本明细按轮次轮转并优先纳入上一轮回归行，同时提供全量失败分布摘要（见 8.3），防止多轮只盯同一批样本而看不见整体失败结构与新增回归。
 
 ### 步骤 3：生成假设
 
@@ -452,6 +457,17 @@ baseline_llm_config_id  # 自动切分模式下 baseline 评测使用的 Judge L
   "iteration_id": 2,
   "context": {
     "dev_baseline_report_summary": {},
+    "failure_overview": {
+      "total_rows": 600,
+      "total_failed": 117,
+      "by_slice": {"按 slice_field 的通过率": {}},
+      "failed_metric_means": {},
+      "error_top": [],
+      "shown_row_ids": [],
+      "shown_count": 30,
+      "regression_row_ids": [],
+      "rotation": {"iteration_no": 2, "window_offset_rows": 30, "total_failed": 117}
+    },
     "failed_rows": [],
     "current_prompt": "",
     "metric_definitions": [],
@@ -462,6 +478,8 @@ baseline_llm_config_id  # 自动切分模式下 baseline 评测使用的 Judge L
   }
 }
 ```
+
+`failed_rows` 是失败样本明细子集，受 `max_thinker_rows` / `max_context_chars` 截断。为避免每轮盯同一批样本：明细窗口按轮次轮转（`(iteration_no - 1) × max_rows mod total_failed`），多轮逐步覆盖全部失败样本；上一轮候选评测引入的回归行（baseline 通过、候选失败，最多占明细预算一半）优先排在最前。`failure_overview` 基于全量失败行聚合，只占几百 token 且不受截断影响 —— 明细被裁时 `shown_row_ids` 动态同步，Thinker 始终知道整体失败结构与本次明细的覆盖范围。
 
 不得包含 holdout baseline 的失败明细或答案。返回体必须解析为结构化工件。
 
@@ -515,6 +533,7 @@ POST /api/optimization/prompt-preview
 POST /api/optimization/campaigns
 GET  /api/optimization/campaigns
 GET  /api/optimization/campaigns/{id}
+GET  /api/optimization/campaigns/{id}/cost-estimate
 
 POST /api/optimization/campaigns/{id}/iterate
 POST /api/optimization/campaigns/{id}/prompt-patches/accept
@@ -548,7 +567,7 @@ POST /api/optimization/prompt-versions
 
 - **优化任务列表**：任务名、状态、当前轮次、最佳提示词、最近门禁结果。
 - **创建表单**：baseline 来源切换、自动识别提示词预览、字段路径兜底、token 预算、轮次上限。
-- **详情页**：诊断/假设/标注建议/反思、dev / validation / holdout 阶段状态、token 消耗、自动循环启动/停止、发布/回滚记录、审计记录。
+- **详情页**：诊断/假设/标注建议/反思、dev / validation / holdout 阶段状态、token 消耗、**预计消耗面板**（样本数、最坏调用量、token 上界、预计耗时、已发生消耗与口径说明）、自动循环启动/停止、发布/回滚记录、审计记录。
 - **标注工作台**：dev baseline 失败明细、Thinker 建议、逐条编辑、批量确认/驳回。
 - **提示词版本管理**：版本列表、diff、发布状态、回滚入口。
 
@@ -583,6 +602,8 @@ POST /api/optimization/prompt-versions
 9. 自动循环受轮次、调用次数、token 预算三重约束；耗尽立即停机并写审计。
 10. 运行中刷新不会把进行中的评测判死；重试同一迭代不产生重复评测或重复发布。
 11. 前端能看到完整优化链路与各阶段状态，而不是只看到评测结果。
+12. 执行前可读取成本预估；口径明确区分"Thinker 只读失败样本（多轮轮转覆盖、回归行优先、附全量失败分布摘要）"与"候选评测跑全量 dev"，并按真实 usage 或字符粗估标注 token 来源，不把粗估伪装成账单级数值。
+13. Thinker 失败样本明细不重复：第 N 轮窗口相对第 N-1 轮前移 `max_thinker_rows`，多轮可覆盖全部失败样本；回归行始终优先进入明细并记录在 `reflection_json.regression_row_ids`。
 
 ---
 

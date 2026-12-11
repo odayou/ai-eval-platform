@@ -298,7 +298,7 @@ const OptimizationListPage: React.FC = () => {
           </Form.Item>
           <Form.Item
             name="subject_endpoint_id"
-            label="被测接口（模板需包含 {{__prompt__}}）"
+            label="被测接口（提示词自动识别）"
             rules={[{ required: true, message: '请选择被测接口' }]}
           >
             <Select placeholder="选择被测接口">

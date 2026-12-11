@@ -115,6 +115,8 @@ class EvalTaskResponse(EvalTaskBrief):
 class EvalRowResultResponse(BaseModel):
     id: int
     eval_task_id: int
+    # 数据行 id：标注工作台与报告对比都以它为行主键，必须下发
+    dataset_row_id: int
     row_index: int
     metric_scores: Optional[Dict[str, Any]] = None
     endpoint_trace: Optional[Dict[str, Any]] = None

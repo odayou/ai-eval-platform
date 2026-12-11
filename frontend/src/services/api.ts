@@ -205,10 +205,29 @@ export const previewOptimizationPrompt = (data: {
   prompt_field_path?: string | null;
 }) => api.post('/optimization/prompt-preview', data).then(r => r.data);
 export const getOptimizationCampaign = (id: number) => api.get(`/optimization/campaigns/${id}`).then(r => r.data);
+export const updateOptimizationCampaign = (id: number, data: any) =>
+  api.put(`/optimization/campaigns/${id}`, data).then(r => r.data);
+export const getOptimizationCostEstimate = (id: number) =>
+  api.get(`/optimization/campaigns/${id}/cost-estimate`).then(r => r.data);
 export const iterateOptimizationCampaign = (id: number, data: any) =>
   api.post(`/optimization/campaigns/${id}/iterate`, data).then(r => r.data);
 export const acceptPromptPatch = (id: number, data: any) =>
   api.post(`/optimization/campaigns/${id}/prompt-patches/accept`, data).then(r => r.data);
+export const startIterationEvaluation = (campaignId: number, iterationId: number) =>
+  api.post(`/optimization/campaigns/${campaignId}/iterations/${iterationId}/evaluate`).then(r => r.data);
+export const getAnnotationReadiness = (id: number) =>
+  api.get(`/optimization/campaigns/${id}/annotation-readiness`).then(r => r.data);
+export const getAnnotationWorkbenchRows = (
+  campaignId: number,
+  params: {
+    iteration_id?: number | null;
+    page: number;
+    page_size: number;
+    result: string;
+    attribution: string;
+    annotation_status: string;
+  },
+) => api.get(`/optimization/campaigns/${campaignId}/annotation-rows`, { params }).then(r => r.data);
 export const getOptimizationIteration = (campaignId: number, iterationId: number) =>
   api.get(`/optimization/campaigns/${campaignId}/iterations/${iterationId}`).then(r => r.data);
 export const refreshOptimizationIteration = (campaignId: number, iterationId: number) =>

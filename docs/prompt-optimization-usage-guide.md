@@ -145,6 +145,37 @@ Thinker 默认走平台配置的外部 `LLMConfig`。只有非 OpenAI 协议的�
 - 每次调用前先预留输入 + 输出 token，超预算立即拒绝并停机，**不重试、不发起付费请求**；实际 usage 累计到 campaign；
 - 预算耗尽时 campaign 置为 `BUDGET_EXHAUSTED`，写审计日志，后台循环停机。
 
+### 3.5 执行前成本预估
+
+任务详情页「任务概览」有**预计消耗**面板，创建完任务就能看到，不需要先跑起来。也可以直接调：
+
+```text
+GET /api/optimization/campaigns/{id}/cost-estimate
+```
+
+只读，不启动任何评测或模型调用。返回的是**剩余轮次下的最坏上界**：
+
+| 维度 | 口径 |
+|---|---|
+| 样本数 | dev / validation / holdout 各多少条，从冻结的 `split_snapshot` 取 |
+| 每轮接口调用 | dev 全量 + validation 全量 + holdout 全量（正常路径）；最坏值含各阶段最多 3 次重建 |
+| 剩余轮次 | `max_iterations - 已用轮次` |
+| 最坏总调用 | 每轮最坏调用 × 剩余轮次 |
+| token 上界 | 接口侧调用量 × 单次 token + Thinker 剩余预算 |
+| 预计耗时 | 最坏总调用 × baseline 实测平均延迟（串行逐条） |
+| 已发生 | 已跑轮数、已落库评测行数、Thinker 实际 token/调用数 |
+
+**两个容易混淆的口径，务必看清：**
+
+1. **Thinker 只读失败样本**（`is_pass=0` 或出错的行）。明细最多 `max_thinker_rows` 条（默认 30），但不是固定同一批：明细按轮次轮转（每轮窗口前移，多轮逐步覆盖全部失败样本），上一轮候选评测引入的回归行（baseline 通过、候选失败）优先排在最前；同时始终附带一份基于全量失败行的分布摘要（失败总数、分片通过率、失败行指标均值、错误类型 top），Thinker 即使只见明细子集也知道整体失败结构。这是"调优依据"。
+2. **候选评测跑全量 dev 行**，不是失败子集。因为门禁要算整体通过率 delta，并检测"修好失败行、弄坏原本通过行"的回归。这是"效果验证"，也是成本大头。
+
+所以别按"只跑失败样本"估算成本。以 600 条 dev、5 轮为例：Thinker 每轮最多看 30 条失败明细（轮转覆盖），但候选评测最坏要跑 3,000 次接口调用。
+
+**token 数字怎么来的**：平台会从已完成 baseline 的 `endpoint_trace` 采样。被测接口若返回 `usage`（OpenAI / Anthropic 字段均兼容），按真实值算，面板标「接口实际 usage」；没返回就按请求体/响应字符数 ÷ 4 粗估，标「按字符粗估」，并明确提示非账单级数值。平台没有模型单价表，**不能换算金额**，调用次数和 token 量只作为成本上界。
+
+另外注意：**被测接口调用不受 `thinker_token_budget` 约束**，那个硬闸只管 Thinker。接口侧消耗靠剩余轮次上限间接约束，通常远大于 Thinker 的 20 万 token。
+
 ---
 
 ## 四、完整玩法流程
@@ -194,8 +225,8 @@ Thinker 默认走平台配置的外部 `LLMConfig`。只有非 OpenAI 协议的�
 
 平台自动执行：
 
-1. 只读 dev baseline 的失败样本；
-2. 读取历史迭代的 `confirmed_annotations_json` 和 `reflection_json`（反思零额外模型调用）；
+1. 只读 dev baseline 的失败样本：明细按轮次轮转（每轮窗口前移，多轮覆盖全部失败样本），上一轮候选评测引入的回归行（baseline 通过、候选失败）优先排在最前，另附全量失败分布摘要（总数、分片通过率、指标均值、错误类型）；
+2. 读取历史迭代的 `confirmed_annotations_json` 和 `reflection_json`（反思含失败门禁项与回归行 ID，零额外模型调用）；
 3. 生成结构化输出：`diagnosis`、`hypothesis`、`annotation_candidates`、`prompt_patch`；
 4. 校验输出：证据行必须属于 dev；`prompt_patch.type` 只能是 `replace_text` 或 `full_rewrite`；`replace_text.old_text` 必须在当前提示词中唯一存在；
 5. 生成候选 `PromptVersion`；
@@ -275,7 +306,7 @@ dev 评测通过 → 自动创建 validation 候选评测
 
 默认 `auto_publish=false`，所以这一步只是确认，不会自动上线。即使把 `auto_publish` 打开，**dev 样本 < 20 时仍然禁止自动发布**（平台硬约束，改 `min_sample_size` 也绕不过）。
 
-每次判定都会自动生成 `reflection_json`：失败门禁项、本轮假设、候选版本 ID。零额外模型调用，下一轮 Thinker 直接读取，详情页可查看。
+每次判定都会自动生成 `reflection_json`：失败门禁项、本轮假设、候选版本 ID、回归行 ID（baseline 通过但候选失败的数据行，下一轮 Thinker 优先处理）。零额外模型调用，下一轮 Thinker 直接读取，详情页可查看。
 
 ### 4.6 自动多轮（可选）
 
@@ -522,7 +553,8 @@ dev baseline 失败明细
 6. 手工提交提示词补丁；
 7. 刷新三层门禁判定（dev → validation → holdout）；
 8. 发布和回滚（仅人工）；
-9. 查看 token 预算消耗、审计记录与各阶段评测状态。
+9. 查看 token 预算消耗、审计记录与各阶段评测状态；
+10. 执行前查看「预计消耗」面板，知道会对多少数据做推算、最坏多少次接口调用、多少 token 和耗时。
 
 ### 7.2 已完成的标注增强
 
@@ -567,7 +599,8 @@ AuditLog
 
 ### 7.4 已知边界
 
-- validation 参与门禁会增加评测调用成本；这部分不计入 Thinker 专用 token 预算，而是通过 `max_iterations` 间接约束。需要精确计入得改评测引擎的 token 统计。
+- validation 参与门禁会增加评测调用成本；这部分与被测接口调用一样，都不计入 Thinker 专用 token 预算，而是通过 `max_iterations` 间接约束。现在评测引擎已采集接口 `usage` 写入 `endpoint_trace`，成本预估能按真实 token 计算；但**预算闸本身仍未覆盖接口侧消耗**，这是当前最需要留意的成本敞口。
+- 成本预估按"全量 dev 候选评测"计算最坏上界，实际因门禁早停通常远低于此；面板不换算金额（系统无单价表）。
 - `require_holdout_pass` 默认 `false`，不配 holdout 的 campaign 跑的是“半闭环”，没有最终验收。
 - 提示词字段实在识别不出来时仍需人工指定路径或填正文，这是必要兜底。
 
@@ -588,6 +621,9 @@ AuditLog
 | “回滚会影响历史报告” | 不会。历史评测任务已有冻结配置 |
 | “候选评测可以写回数据集” | 不行。候选评测强制 `task_only` |
 | “所有报告都能直接标注用于优化” | 不行。只有 campaign 的 dev baseline 可以 |
+| "只对失败样本调优，所以只重跑失败样本" | 错。Thinker 只读失败样本（多轮轮转覆盖），但候选评测跑全量 dev，因为门禁要算整体通过率和回归 |
+| “成本预估给的是准确账单金额” | 不是。是调用量/token 的最坏上界，无单价表，接口无 usage 时按字符粗估 |
+| “token 预算闸管住了所有花钱的调用” | 没有。硬闸只管 Thinker；被测接口调用靠轮次上限间接约束，通常才是大头 |
 
 ---
 
@@ -599,5 +635,6 @@ AuditLog
 dev 用来学，validation 用来筛，holdout 用来考；
 Thinker 出建议，人工来确认；
 自动循环跑到门禁过，发布回滚人来做；
+创建先看预计消耗，别把失败样本当全量；
 原始数据不改，预算耗尽就停，提示词版本化。
 ```

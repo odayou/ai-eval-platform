@@ -420,9 +420,11 @@ export interface DatasetRowAnnotation {
   annotation_version_id?: number | null;
   expected_answer?: string | null;
   rationale?: string | null;
+  segments?: Array<{ target: string; expected_answer: string; rationale?: string }> | null;
   status: string;
   source: string;
   confidence?: number | null;
+  calibre_fingerprint?: string | null;
   created_at: string;
   updated_at?: string | null;
 }
@@ -459,6 +461,64 @@ export interface CampaignDetail {
   annotations: DatasetRowAnnotation[];
   annotation_versions: AnnotationVersion[];
   audit_logs: AuditLog[];
+}
+
+export interface CostEstimate {
+  campaign_id: number;
+  scope: {
+    dev_rows: number;
+    validation_rows: number;
+    holdout_rows: number;
+    baseline_failed_rows: number | null;
+    thinker_max_rows: number;
+    thinker_rows_actually_read: number | null;
+    baseline_already_completed: boolean;
+    judge_llm_metrics: string[];
+  };
+  per_iteration: {
+    dev_calls: number;
+    validation_calls: number;
+    holdout_calls: number;
+    judge_calls: number;
+    endpoint_calls_nominal: number;
+    endpoint_calls_worst: number;
+    stage_retry_cap: number;
+  };
+  limits: {
+    max_iterations: number;
+    iterations_used: number;
+    iterations_remaining: number;
+    thinker_token_budget: number;
+    thinker_token_used: number;
+    thinker_token_remaining: number;
+    thinker_call_count: number;
+    thinker_calls_max_total: number;
+    thinker_calls_remaining: number;
+  };
+  worst_case: {
+    endpoint_calls: number;
+    judge_calls: number;
+    endpoint_tokens: number | null;
+    thinker_tokens: number;
+    total_tokens: number | null;
+    estimated_minutes: number | null;
+  };
+  actual: {
+    iterations: number;
+    endpoint_calls: number;
+    endpoint_tokens: number | null;
+    thinker_tokens: number;
+    thinker_calls: number;
+  };
+  measurement: {
+    sampled_rows: number;
+    avg_latency_ms: number | null;
+    avg_input_tokens: number | null;
+    avg_output_tokens: number | null;
+    avg_total_tokens: number | null;
+    token_source: 'reported_usage' | 'estimated_from_chars' | 'unavailable';
+  };
+  caveats: string[];
 }
 
 export interface OptimizationIteratePayload {

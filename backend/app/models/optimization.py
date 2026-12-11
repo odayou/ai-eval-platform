@@ -189,9 +189,15 @@ class DatasetRowAnnotation(Base):
     annotation_version_id = Column(Integer, ForeignKey("annotation_versions.id"), nullable=True)
     expected_answer = Column(Text, nullable=True)
     rationale = Column(Text, nullable=True)
+    # 分段校正：模型输出包含多个事项时，标注可只针对其中某些部分
+    # [{target: 针对输出的哪个部分, expected_answer: 该部分正确答案, rationale: 校正理由}]
+    segments = Column(JSON, nullable=True)
     status = Column(String(50), default="candidate", nullable=False)
     source = Column(String(50), default="human", nullable=False)
     confidence = Column(Float, nullable=True)
+    # 口径指纹：标注保存时的评测口径（指标配置+响应映射+关注字段）哈希；
+    # 消费侧比对不一致时降级为"待重新确认"，不进优化上下文
+    calibre_fingerprint = Column(String(64), nullable=True)
     created_by = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=func.now())
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now())

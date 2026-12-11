@@ -258,6 +258,19 @@ def ensure_runtime_schema() -> None:
             with engine.begin() as connection:
                 connection.execute(text("ALTER TABLE scenario_metrics ADD COLUMN prompt_override TEXT"))
 
+    if "dataset_row_annotations" in table_names:
+        annotation_columns = {
+            column["name"] for column in inspector.get_columns("dataset_row_annotations")
+        }
+        if "segments" not in annotation_columns:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE dataset_row_annotations ADD COLUMN segments JSON"))
+        if "calibre_fingerprint" not in annotation_columns:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE dataset_row_annotations ADD COLUMN calibre_fingerprint VARCHAR(64)")
+                )
+
 
 def get_db():
     db = SessionLocal()

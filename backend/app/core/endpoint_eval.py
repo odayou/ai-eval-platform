@@ -307,6 +307,41 @@ def _raise_for_status_with_body(response: httpx.Response, raw_text: str) -> None
     )
 
 
+def extract_usage(payload: t.Any) -> dict[str, t.Any] | None:
+    """从接口响应中提取 token usage，兼容常见厂商字段命名。
+
+    返回 {"prompt_tokens", "completion_tokens", "total_tokens"} 或 None。
+    无法识别时返回 None，由调用方按字符粗估。
+    """
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("usage")
+    if not isinstance(raw, dict):
+        return None
+
+    def _int(*keys: str) -> int | None:
+        for key in keys:
+            value = raw.get(key)
+            if isinstance(value, (int, float)) and value >= 0:
+                return int(value)
+            if isinstance(value, str) and value.strip().isdigit():
+                return int(value.strip())
+        return None
+
+    prompt = _int("prompt_tokens", "input_tokens", "promptTokens")
+    completion = _int("completion_tokens", "output_tokens", "completionTokens")
+    total = _int("total_tokens", "totalTokens")
+    if total is None and (prompt is not None or completion is not None):
+        total = (prompt or 0) + (completion or 0)
+    if total is None and prompt is None and completion is None:
+        return None
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+
+
 async def _invoke_json(
     client: httpx.AsyncClient,
     url: str,
@@ -332,6 +367,7 @@ async def _invoke_json(
         "raw_response": raw_text[:20000],
         "parsed_response": parsed_response if isinstance(parsed_response, (dict, list)) else None,
         "answer": answer,
+        "usage": extract_usage(parsed_response),
     }
 
 
@@ -344,6 +380,7 @@ async def _invoke_sse(
     answer_parts: list[str] = []
     final_answer: str | None = None
     raw_events: list[str] = []
+    usage: dict[str, t.Any] | None = None
     status_code = 0
     content_type = ""
     async with client.stream("POST", url, headers=headers, json=request_body) as response:
@@ -361,6 +398,9 @@ async def _invoke_sse(
                 continue
             raw_events.append(payload_text)
             payload = _safe_json(payload_text)
+            event_usage = extract_usage(payload)
+            if event_usage is not None:
+                usage = event_usage
             text = _first_path(payload, ["answer", "data.answer", "content", "text", "delta", "choices.0.delta.content"])
             if isinstance(text, str) and text:
                 answer_parts.append(text)
@@ -374,6 +414,7 @@ async def _invoke_sse(
         "raw_response": "\n".join(raw_events)[:20000],
         "parsed_response": {"answer": answer, "events": raw_events[:50]},
         "answer": answer,
+        "usage": usage,
     }
 
 

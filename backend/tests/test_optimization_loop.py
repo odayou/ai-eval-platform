@@ -364,6 +364,187 @@ def test_thinker_payload_includes_confirmed_dev_annotations_only(
     assert "HOLDOUT_RATIONALE" not in json.dumps(payload, ensure_ascii=False)
 
 
+def _extend_rows(client, env, count):
+    for index in range(5, count + 1):
+        client.post(
+            f"/api/datasets/{env['dataset']['id']}/rows",
+            json={"data": {"user_input": f"q{index}", "reference": f"right{index}"}},
+        )
+    return client.get(
+        f"/api/datasets/{env['dataset']['id']}/rows", params={"page_size": 100}
+    ).json()["items"]
+
+
+def _partial_fake(pass_inputs):
+    async def fake(row_data, target_config):
+        question = str(row_data.get("user_input") or "")
+        answer = f"right{question[1:]}" if question in pass_inputs else "wrong"
+        return {
+            "status_code": 200,
+            "latency_ms": 10,
+            "raw_response": json.dumps({"data": {"answer": answer}}),
+            "parsed_response": {"data": {"answer": answer}},
+        }
+
+    return fake
+
+
+def test_thinker_payload_rotation_and_failure_overview(
+    client, db, test_llm_payload, monkeypatch
+):
+    from app.core import evaluation_engine
+
+    env = _setup_env(client, test_llm_payload)
+    rows = _extend_rows(client, env, 8)
+    dev = _make_baseline(client, env, "dev rotation", [row["id"] for row in rows])
+    monkeypatch.setattr(
+        evaluation_engine, "invoke_endpoint", _partial_fake({"q1", "q2"})
+    )
+    _run_task(db, dev["id"])
+    dev_task = db.query(EvalTask).filter(EvalTask.id == dev["id"]).one()
+
+    payload = build_thinker_payload(
+        db, dev_task, "当前提示词", [], 3, 60000, slice_field="user_input"
+    )
+    overview = payload["context"]["failure_overview"]
+    assert overview["total_rows"] == 8
+    assert overview["total_failed"] == 6
+    assert overview["shown_count"] == 3
+    assert overview["rotation"]["iteration_no"] == 1
+    assert overview["rotation"]["window_offset_rows"] == 0
+    shown_inputs = [
+        item["input"]["user_input"] for item in payload["context"]["failed_rows"]
+    ]
+    assert shown_inputs == ["q3", "q4", "q5"]
+    assert overview["by_slice"]["q3"] == {"total": 1, "failed": 1, "pass_rate": 0.0}
+    assert overview["by_slice"]["q1"]["pass_rate"] == 1.0
+
+    previous = [
+        SimpleNamespace(
+            campaign_id=None,
+            iteration_no=1,
+            eval_task_id=None,
+            diagnosis_json={},
+            hypothesis_json={},
+            decision="reject",
+            confirmed_annotations_json=[],
+            reflection_json={"failed_checks": ["min_pass_rate_delta"]},
+        )
+    ]
+    payload2 = build_thinker_payload(db, dev_task, "当前提示词", previous, 3, 60000)
+    shown_inputs2 = [
+        item["input"]["user_input"] for item in payload2["context"]["failed_rows"]
+    ]
+    assert shown_inputs2 == ["q6", "q7", "q8"]
+    overview2 = payload2["context"]["failure_overview"]
+    assert overview2["rotation"]["iteration_no"] == 2
+    assert overview2["rotation"]["window_offset_rows"] == 3
+    assert overview2["regression_row_ids"] == []
+
+
+def test_thinker_payload_prioritizes_regression_rows(
+    client, db, test_llm_payload, monkeypatch
+):
+    from app.core import evaluation_engine
+
+    env = _setup_env(client, test_llm_payload)
+    rows = _extend_rows(client, env, 8)
+    dev = _make_baseline(client, env, "dev regression", [row["id"] for row in rows])
+    monkeypatch.setattr(
+        evaluation_engine, "invoke_endpoint", _partial_fake({"q1", "q2"})
+    )
+    _run_task(db, dev["id"])
+    dev_task = db.query(EvalTask).filter(EvalTask.id == dev["id"]).one()
+
+    candidate = _make_baseline(
+        client, env, "上一轮候选", [row["id"] for row in rows]
+    )
+    monkeypatch.setattr(evaluation_engine, "invoke_endpoint", _partial_fake(set()))
+    _run_task(db, candidate["id"])
+
+    previous = [
+        SimpleNamespace(
+            campaign_id=None,
+            iteration_no=1,
+            eval_task_id=candidate["id"],
+            diagnosis_json={},
+            hypothesis_json={},
+            decision="reject",
+            confirmed_annotations_json=[],
+            reflection_json=None,
+        )
+    ]
+    payload = build_thinker_payload(db, dev_task, "当前提示词", previous, 4, 60000)
+    overview = payload["context"]["failure_overview"]
+    q1_id = rows[0]["id"]
+    q2_id = rows[1]["id"]
+    assert overview["regression_row_ids"] == [q1_id, q2_id]
+    shown = payload["context"]["failed_rows"]
+    assert [item["dataset_row_id"] for item in shown[:2]] == [q1_id, q2_id]
+    assert shown[0]["input"]["user_input"] == "q1"
+    # 回归行之后的窗口按轮转 offset=4 继续，而不是从 row_index 头部重复
+    assert [item["input"]["user_input"] for item in shown[2:]] == ["q7", "q8"]
+
+
+def test_reflection_json_contains_regression_row_ids(
+    client, db, test_llm_payload, monkeypatch
+):
+    import app.api.optimization as optimization_api
+    from app.core import evaluation_engine
+    from app.models.optimization import OptimizationIteration
+
+    env = _setup_env(client, test_llm_payload)
+    dev = _make_baseline(
+        client, env, "dev reflection", [row["id"] for row in env["rows"]]
+    )
+    monkeypatch.setattr(
+        evaluation_engine, "invoke_endpoint", _partial_fake({"q1", "q2", "q3", "q4"})
+    )
+    _run_task(db, dev["id"])
+    campaign = client.post(
+        "/api/optimization/campaigns",
+        json={
+            "name": "反思回归测试",
+            "subject_endpoint_id": env["target"]["id"],
+            "thinker_llm_config_id": env["llm"]["id"],
+            "dev_baseline_eval_id": dev["id"],
+            "gate_policy_id": env["gate"]["id"],
+            "initial_prompt_name": "v0",
+            "initial_prompt_content": "旧提示词",
+        },
+    ).json()
+    monkeypatch.setattr(optimization_api, "_launch_evaluation", lambda task_id: None)
+    iteration = client.post(
+        f"/api/optimization/campaigns/{campaign['id']}/iterate",
+        json={
+            "use_thinker": False,
+            "prompt_patch_json": {
+                "type": "replace_text",
+                "old_text": "旧提示词",
+                "new_text": "新提示词",
+            },
+        },
+    ).json()
+    monkeypatch.setattr(
+        evaluation_engine, "invoke_endpoint", _partial_fake({"q2", "q3", "q4"})
+    )
+    _run_task(db, iteration["eval_task_id"])
+    client.post(
+        f"/api/optimization/campaigns/{campaign['id']}/iterations/{iteration['id']}/refresh"
+    )
+    decided = client.post(
+        f"/api/optimization/campaigns/{campaign['id']}/iterations/{iteration['id']}/decide",
+        json={"action": "reject"},
+    ).json()
+    assert decided["decision"] == "reject"
+    record = (
+        db.query(OptimizationIteration)
+        .filter(OptimizationIteration.id == iteration["id"])
+        .one()
+    )
+    assert record.reflection_json["regression_row_ids"] == [env["rows"][0]["id"]]
+
+
 def test_thinker_output_validation_rejects_bad_evidence_and_patch():
     base_prompt = "请回答：旧提示词。旧提示词"
     good = parse_thinker_output(
@@ -688,12 +869,24 @@ def test_annotation_workbench_save_endpoint_validates_dev_rows(
     assert versions[0]["annotation_ids"] == [persisted[0]["id"]]
     assert any(log["action"] == "annotation.save" for log in detail["audit_logs"])
 
-    # row_ids 为新字段名，annotation_ids 仍保留兼容
+    # row_ids 为新字段名，annotation_ids 仍保留兼容；
+    # F2 防护：批量确认模型建议必须显式声明已逐条复核
+    no_review = client.post(
+        f"/api/optimization/campaigns/{campaign['id']}/annotations/confirm",
+        json={
+            "iteration_id": iteration["id"],
+            "row_ids": [env["rows"][0]["id"]],
+        },
+    )
+    assert no_review.status_code == 422
+    assert "复核" in no_review.json()["detail"]
+
     confirmed = client.post(
         f"/api/optimization/campaigns/{campaign['id']}/annotations/confirm",
         json={
             "iteration_id": iteration["id"],
             "row_ids": [env["rows"][0]["id"]],
+            "review": True,
         },
     )
     assert confirmed.status_code == 200
@@ -1452,3 +1645,131 @@ def test_legacy_baseline_auto_extracts_matching_prompt(client, db, test_llm_payl
         if item["id"] == campaign["initial_prompt_version_id"]
     )
     assert initial["content"] == "你是资深客服，回答要简洁分点。"
+
+
+def test_extract_usage_handles_openai_and_anthropic_shapes():
+    from app.core.endpoint_eval import extract_usage
+
+    assert extract_usage({
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+    }) == {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+    assert extract_usage({
+        "usage": {"input_tokens": "80", "output_tokens": 30}
+    }) == {"prompt_tokens": 80, "completion_tokens": 30, "total_tokens": 110}
+    assert extract_usage({"data": {"answer": "x"}}) is None
+    assert extract_usage({"usage": "not-a-dict"}) is None
+
+
+def _cost_setup(client, db, test_llm_payload, monkeypatch, *, with_usage=False):
+    import app.api.optimization as optimization_api
+    from app.core import evaluation_engine
+
+    env = _setup_env(client, test_llm_payload)
+    for index in range(5, 51):
+        client.post(
+            f"/api/datasets/{env['dataset']['id']}/rows",
+            json={"data": {"user_input": f"q{index}", "reference": f"right{index}"}},
+        )
+    monkeypatch.setattr(optimization_api, "_launch_evaluation", lambda task_id: None)
+
+    async def fake_with_usage(row_data, target_config):
+        prompt = str(row_data.get("__prompt__") or "")
+        question = str(row_data.get("user_input") or "")
+        answer = f"right{question[1:]}" if "新提示词" in prompt else "wrong"
+        return {
+            "status_code": 200,
+            "latency_ms": 2500,
+            "raw_response": json.dumps({"data": {"answer": answer}}),
+            "parsed_response": {"data": {"answer": answer}},
+            "usage": {"prompt_tokens": 1800, "completion_tokens": 140, "total_tokens": 1940},
+        }
+
+    monkeypatch.setattr(
+        evaluation_engine, "invoke_endpoint",
+        fake_with_usage if with_usage else _fake_invoke(),
+    )
+    campaign = client.post(
+        "/api/optimization/campaigns",
+        json={
+            "name": "成本预估任务",
+            "subject_endpoint_id": env["target"]["id"],
+            "thinker_llm_config_id": env["llm"]["id"],
+            "dataset_id": env["dataset"]["id"],
+            "scenario_id": env["scenario"]["id"],
+            "baseline_llm_config_id": env["llm"]["id"],
+            "split_seed": "cost-estimate-split",
+            "auto_run_baselines": False,
+            "gate_policy_id": env["gate"]["id"],
+            "initial_prompt_name": "v0",
+            "initial_prompt_content": "旧提示词",
+        },
+    ).json()
+    split = campaign["split_snapshot"]
+    for name in ("dev", "validation", "holdout"):
+        if split.get(name, {}).get("eval_task_id"):
+            _run_task(db, split[name]["eval_task_id"])
+    db.expire_all()
+    return env, campaign, split
+
+
+def test_cost_estimate_reports_full_dev_scope_not_failed_subset(client, db, test_llm_payload, monkeypatch):
+    _env, campaign, split = _cost_setup(client, db, test_llm_payload, monkeypatch)
+    resp = client.get(f"/api/optimization/campaigns/{campaign['id']}/cost-estimate")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+
+    n_dev = len(split["dev"]["row_ids"])
+    assert data["scope"]["dev_rows"] == n_dev
+    assert data["per_iteration"]["dev_calls"] == n_dev
+    # 候选评测跑全量 dev，不是失败子集
+    assert data["worst_case"]["endpoint_calls"] >= n_dev * data["limits"]["iterations_remaining"]
+    # Thinker 只读失败样本，且不超过 max_rows
+    assert data["scope"]["thinker_rows_actually_read"] <= data["scope"]["thinker_max_rows"]
+    assert data["scope"]["baseline_already_completed"] is True
+    assert data["measurement"]["token_source"] in {"estimated_from_chars", "reported_usage"}
+    assert any("全量 dev" in item for item in data["caveats"])
+    assert data["actual"]["iterations"] == 0
+
+
+def test_cost_estimate_prefers_reported_usage(client, db, test_llm_payload, monkeypatch):
+    _env, campaign, _split = _cost_setup(
+        client, db, test_llm_payload, monkeypatch, with_usage=True
+    )
+    resp = client.get(f"/api/optimization/campaigns/{campaign['id']}/cost-estimate")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["measurement"]["token_source"] == "reported_usage"
+    assert data["measurement"]["avg_total_tokens"] == 1940
+    assert data["measurement"]["avg_latency_ms"] == 2500
+    assert data["worst_case"]["endpoint_calls"] > 0
+    assert data["worst_case"]["endpoint_tokens"] == data["worst_case"]["endpoint_calls"] * 1940
+
+
+def test_cost_estimate_tracks_actual_consumption(client, db, test_llm_payload, monkeypatch):
+    _env, campaign, _split = _cost_setup(client, db, test_llm_payload, monkeypatch)
+    iteration = client.post(
+        f"/api/optimization/campaigns/{campaign['id']}/iterate",
+        json={
+            "use_thinker": False,
+            "hypothesis_json": {"statement": "换提示词"},
+            "prompt_patch_json": {
+                "type": "replace_text",
+                "old_text": "旧提示词",
+                "new_text": "新提示词",
+            },
+        },
+    ).json()
+    _run_task(db, iteration["eval_task_id"])
+    db.expire_all()
+
+    data = client.get(
+        f"/api/optimization/campaigns/{campaign['id']}/cost-estimate"
+    ).json()
+    assert data["limits"]["iterations_used"] == 1
+    assert data["limits"]["iterations_remaining"] == data["limits"]["max_iterations"] - 1
+    assert data["actual"]["iterations"] == 1
+    assert data["actual"]["endpoint_calls"] >= len(_split["dev"]["row_ids"])
+
+
+def test_cost_estimate_404_for_missing_campaign(client):
+    assert client.get("/api/optimization/campaigns/999999/cost-estimate").status_code == 404

@@ -1,17 +1,24 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  Alert,
+  AutoComplete,
   Button,
+  Card,
+  Checkbox,
   Descriptions,
+  Divider,
   Form,
   Input,
   InputNumber,
   Modal,
   Select,
   Space,
+  Statistic,
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
@@ -28,7 +35,7 @@ import {
 } from '@ant-design/icons';
 
 import * as api from '../services/api';
-import type { CampaignDetail, OptimizationIteration } from '../types';
+import type { CampaignDetail, CostEstimate, OptimizationIteration } from '../types';
 
 const { Title, Paragraph, Text } = Typography;
 const { Option } = Select;
@@ -87,6 +94,12 @@ const OptimizationDetailPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const [form] = Form.useForm();
   const [annotationForm] = Form.useForm();
+  const [editForm] = Form.useForm();
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editSubmitting, setEditSubmitting] = useState(false);
+  const [endpoints, setEndpoints] = useState<any[]>([]);
+  const [llmConfigs, setLlmConfigs] = useState<any[]>([]);
+  const [policies, setPolicies] = useState<any[]>([]);
   const [detail, setDetail] = useState<CampaignDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedIteration, setSelectedIteration] = useState<OptimizationIteration | null>(null);
@@ -100,8 +113,25 @@ const OptimizationDetailPage: React.FC = () => {
   const [annotationPage, setAnnotationPage] = useState(1);
   const [annotationPageSize, setAnnotationPageSize] = useState(10);
   const [annotationTotal, setAnnotationTotal] = useState(0);
-  const [annotationStatusFilter, setAnnotationStatusFilter] = useState<'all' | 'pending' | 'confirmed' | 'rejected'>('all');
+  const [annotationStatusFilter, setAnnotationStatusFilter] = useState<'all' | 'pending' | 'candidate' | 'confirmed' | 'rejected'>('all');
+  const [annotationResultFilter, setAnnotationResultFilter] = useState<'all' | 'failed' | 'error' | 'passed'>('all');
+  const [annotationAttributionFilter, setAnnotationAttributionFilter] = useState<'all' | 'execution_error' | 'deterministic' | 'judge' | 'unknown' | 'none'>('all');
   const [annotationModalRow, setAnnotationModalRow] = useState<any | null>(null);
+  const [annotationReadiness, setAnnotationReadiness] = useState<any | null>(null);
+  const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null);
+  const [costLoading, setCostLoading] = useState(false);
+
+  const loadCostEstimate = useCallback(async () => {
+    if (!campaignId) return;
+    setCostLoading(true);
+    try {
+      setCostEstimate(await api.getOptimizationCostEstimate(campaignId));
+    } catch {
+      setCostEstimate(null);
+    } finally {
+      setCostLoading(false);
+    }
+  }, [campaignId]);
 
   const loadDetail = useCallback(async () => {
     if (!campaignId) return;
@@ -109,6 +139,9 @@ const OptimizationDetailPage: React.FC = () => {
     try {
       const data: CampaignDetail = await api.getOptimizationCampaign(campaignId);
       setDetail(data);
+      api.getOptimizationCostEstimate(campaignId)
+        .then(setCostEstimate)
+        .catch(() => setCostEstimate(null));
       setSelectedIteration((current) => {
         if (!data.iterations.length) return null;
         const found = data.iterations.find((item) => item.id === current?.id);
@@ -124,6 +157,16 @@ const OptimizationDetailPage: React.FC = () => {
   useEffect(() => {
     loadDetail();
   }, [loadDetail]);
+
+  useEffect(() => {
+    Promise.all([api.listEndpointTargets(), api.listLLMConfigs(), api.listGatePolicies()])
+      .then(([endpointData, llmData, policyData]) => {
+        setEndpoints(Array.isArray(endpointData) ? endpointData : []);
+        setLlmConfigs(Array.isArray(llmData) ? llmData : []);
+        setPolicies(Array.isArray(policyData) ? policyData : []);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const hasRunning = detail?.iterations.some(
     (item) =>
@@ -156,25 +199,40 @@ const OptimizationDetailPage: React.FC = () => {
   };
 
   const loadAnnotationRows = async () => {
-    if (!detail || !selectedIteration) {
+    if (!detail) {
       setAnnotationRows([]);
       return;
     }
     setAnnotationLoading(true);
     try {
-      const data = await api.getReportRows(
-        detail.campaign.dev_baseline_eval_id,
-        annotationPage,
-        annotationPageSize,
-      );
+      // 工作台数据源：结果/归因/标注状态筛选与服务端分页同口径，total 即筛选后总数
+      const data = await api.getAnnotationWorkbenchRows(campaignId, {
+        iteration_id: selectedIteration?.id ?? null,
+        page: annotationPage,
+        page_size: annotationPageSize,
+        result: annotationResultFilter,
+        attribution: annotationAttributionFilter,
+        annotation_status: annotationStatusFilter,
+      });
       setAnnotationTotal(data.total || 0);
-      const candidates = selectedIteration.annotation_candidates_json || [];
-      const confirmed = selectedIteration.confirmed_annotations_json || [];
+      // 无迭代时进入先行标注模式：仅 baseline 明细 + campaign 级标注（iteration_id 为空）
+      const candidates = selectedIteration?.annotation_candidates_json || [];
+      const confirmed = selectedIteration?.confirmed_annotations_json || [];
       const persisted = detail.annotations || [];
       const byRow = (items: any[], rowId: number) =>
         items.find((item: any) => Number(item.row_id) === Number(rowId));
-      const persistedByRow = (rowId: number) =>
-        persisted.find((item: any) => Number(item.dataset_row_id) === Number(rowId));
+      const persistedByRow = (rowId: number) => {
+        const matches = persisted.filter(
+          (item: any) => Number(item.dataset_row_id) === Number(rowId),
+        );
+        if (selectedIteration) {
+          const iterMatch = matches.find(
+            (item: any) => Number(item.iteration_id) === Number(selectedIteration.id),
+          );
+          if (iterMatch) return iterMatch;
+        }
+        return matches.find((item: any) => item.iteration_id == null) || matches[0];
+      };
 
       const merged = (data.items || []).map((row: any) => {
         const snapshot = row.input_snapshot || {};
@@ -182,18 +240,28 @@ const OptimizationDetailPage: React.FC = () => {
         const extracted = trace.extracted_fields || {};
         const persistedItem = persistedByRow(row.dataset_row_id);
         const jsonCandidate = byRow(candidates, row.dataset_row_id) || {};
-        const candidate = persistedItem || jsonCandidate;
+        const candidate: any = persistedItem || jsonCandidate;
         const confirmedItem = byRow(confirmed, row.dataset_row_id);
         const status = confirmedItem?.status || persistedItem?.status || candidate.status || (candidate.row_id ? 'candidate' : 'pending');
+        // 口径指纹比对：旧口径标注降级为待重新确认
+        const currentFingerprint = annotationReadiness?.calibre_fingerprint;
+        const stale = !!(
+          persistedItem?.calibre_fingerprint &&
+          currentFingerprint &&
+          persistedItem.calibre_fingerprint !== currentFingerprint
+        );
         return {
           ...row,
           input_text: textOf(snapshot.user_input ?? snapshot.question ?? snapshot.input),
           response_text: textOf(extracted.response ?? snapshot.response),
           reference_text: textOf(snapshot.reference ?? snapshot.expected_answer),
+          attribution: row.attribution || null,
+          stale,
           annotation: {
             row_id: row.dataset_row_id,
             expected_answer: persistedItem?.expected_answer ?? candidate.expected_answer ?? snapshot.reference ?? '',
             rationale: persistedItem?.rationale ?? candidate.rationale ?? '',
+            segments: persistedItem?.segments ?? [],
             status,
             source: persistedItem?.source || candidate.source || (candidate.row_id ? 'model' : 'human'),
             confidence: persistedItem?.confidence ?? candidate.confidence ?? null,
@@ -203,10 +271,7 @@ const OptimizationDetailPage: React.FC = () => {
         };
       });
 
-      const filtered = annotationStatusFilter === 'all'
-        ? merged
-        : merged.filter((row: any) => row.annotation.status === annotationStatusFilter);
-      setAnnotationRows(filtered);
+      setAnnotationRows(merged);
     } catch (error: any) {
       message.error(error?.response?.data?.detail || '加载标注明细失败');
     } finally {
@@ -217,15 +282,19 @@ const OptimizationDetailPage: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'annotations') {
       loadAnnotationRows();
+      api.getAnnotationReadiness(campaignId)
+        .then(setAnnotationReadiness)
+        .catch(() => setAnnotationReadiness(null));
     }
-  }, [detail, selectedIteration, activeTab, annotationStatusFilter, annotationPage, annotationPageSize]);
+  }, [detail, selectedIteration, activeTab, annotationStatusFilter, annotationResultFilter, annotationAttributionFilter, annotationPage, annotationPageSize]);
 
-  const saveAnnotationItems = async (items: any[], successText: string) => {
-    if (!selectedIteration || !items.length) return;
+  const saveAnnotationItems = async (items: any[], successText: string, review = false) => {
+    if (!items.length) return;
     await runAction(
       () => api.saveOptimizationAnnotations(campaignId, {
-        iteration_id: selectedIteration.id,
+        iteration_id: selectedIteration?.id ?? null,
         items,
+        review,
       }),
       successText,
     );
@@ -236,6 +305,7 @@ const OptimizationDetailPage: React.FC = () => {
     annotationForm.setFieldsValue({
       expected_answer: row.annotation.expected_answer || '',
       rationale: row.annotation.rationale || '',
+      segments: row.annotation.segments || [],
       status: row.annotation.status === 'pending' ? 'candidate' : row.annotation.status || 'candidate',
       confidence: row.annotation.confidence ?? undefined,
     });
@@ -252,6 +322,7 @@ const OptimizationDetailPage: React.FC = () => {
     const item = {
       ...annotationModalRow.annotation,
       ...values,
+      segments: values.segments || [],
       confidence: values.confidence ?? null,
       source: 'human',
     };
@@ -265,6 +336,39 @@ const OptimizationDetailPage: React.FC = () => {
       () => api.iterateOptimizationCampaign(campaignId, { use_thinker: true }),
       '已创建迭代并启动 dev 评测',
     );
+
+  const openEditModal = () => {
+    setEditModalOpen(true);
+    editForm.setFieldsValue({
+      name: campaign?.name,
+      description: campaign?.description,
+      thinker_llm_config_id: campaign?.thinker_llm_config_id ?? undefined,
+      thinker_endpoint_id: campaign?.thinker_endpoint_id ?? undefined,
+      gate_policy_id: campaign?.gate_policy_id ?? undefined,
+      max_iterations: campaign?.max_iterations,
+      thinker_token_budget: campaign?.thinker_token_budget,
+    });
+  };
+
+  const handleEditSave = async () => {
+    let values: any;
+    try {
+      values = await editForm.validateFields();
+    } catch {
+      return;
+    }
+    setEditSubmitting(true);
+    try {
+      await api.updateOptimizationCampaign(campaignId, values);
+      message.success('任务配置已更新');
+      setEditModalOpen(false);
+      await loadDetail();
+    } catch (error: any) {
+      message.error(error?.response?.data?.detail || '更新任务配置失败');
+    } finally {
+      setEditSubmitting(false);
+    }
+  };
 
   const handleManualPatch = async () => {
     let values: any;
@@ -281,6 +385,7 @@ const OptimizationDetailPage: React.FC = () => {
     try {
       payload = {
         use_thinker: false,
+        run_eval: values.run_eval !== false,
         diagnosis_json: parse(values.diagnosis_json, undefined),
         hypothesis_json: parse(values.hypothesis_json, undefined),
         annotation_candidates_json: parse(values.annotation_candidates_json, undefined),
@@ -401,6 +506,19 @@ const OptimizationDetailPage: React.FC = () => {
             刷新判定
           </Button>
           <Button
+            icon={<ThunderboltOutlined />}
+            loading={busy}
+            disabled={iteration.status !== 'PATCH_READY'}
+            onClick={() =>
+              runAction(
+                () => api.startIterationEvaluation(campaignId, iteration.id),
+                '候选评测已启动',
+              )
+            }
+          >
+            启动候选评测
+          </Button>
+          <Button
             icon={<CheckCircleOutlined />}
             loading={busy}
             disabled={!!iteration.decision || iteration.status !== 'GATE_PASSED'}
@@ -431,17 +549,25 @@ const OptimizationDetailPage: React.FC = () => {
             onClick={() =>
               runAction(
                 () =>
-                  api.confirmOptimizationAnnotations(campaignId, {
+                  api.saveOptimizationAnnotations(campaignId, {
                     iteration_id: iteration.id,
-                    row_ids: (iteration.annotation_candidates_json || []).map(
-                      (item: any) => item.row_id,
-                    ),
+                    items: (iteration.annotation_candidates_json || [])
+                      .filter((item: any) => item.row_id != null)
+                      .map((item: any) => ({
+                        row_id: item.row_id,
+                        expected_answer: item.expected_answer || '',
+                        rationale: item.rationale || '',
+                        segments: item.segments || [],
+                        status: 'candidate',
+                        source: 'model',
+                        confidence: item.confidence ?? null,
+                      })),
                   }),
-                '标注建议已确认（不写回数据集）',
+                '已采纳为候选（待复核），请在标注工作台逐条复核',
               )
             }
           >
-            确认全部标注建议
+            采纳建议为候选（待复核）
           </Button>
         </Space>
 
@@ -505,33 +631,44 @@ const OptimizationDetailPage: React.FC = () => {
   };
 
   const renderAnnotationWorkbench = () => {
-    if (!selectedIteration) {
-      return <Text type="secondary">请先执行一轮迭代，再在这里人工标注。</Text>;
-    }
-
     const adoptThinker = async () => {
+      // F2：模型建议只落候选（待复核），不允许直通确认
       const items = annotationRows
         .filter((row: any) => row.annotation.thinker_expected_answer)
         .map((row: any) => ({
           ...row.annotation,
           expected_answer: row.annotation.thinker_expected_answer,
           rationale: row.annotation.thinker_rationale,
-          status: 'confirmed',
+          status: 'candidate',
           source: 'model',
           confidence: row.annotation.confidence ?? 0.8,
         }));
-      await saveAnnotationItems(items, `已采纳 ${items.length} 条 Thinker 建议`);
+      await saveAnnotationItems(items, `已采纳 ${items.length} 条 Thinker 建议（待复核）`);
     };
 
     const confirmVisible = async () => {
+      // 模型来源的候选必须逐条复核（点行内"复核确认"），不参与批量确认
       const items = annotationRows
-        .filter((row: any) => row.annotation.expected_answer)
+        .filter((row: any) => row.annotation.expected_answer && row.annotation.source !== 'model')
         .map((row: any) => ({
           ...row.annotation,
           status: 'confirmed',
           source: 'human',
         }));
+      if (!items.length) {
+        message.info('本页没有可批量确认的人工标注：模型建议请逐条复核确认');
+        return;
+      }
       await saveAnnotationItems(items, `已确认 ${items.length} 条标注`);
+    };
+
+    const reviewRow = async (row: any) => {
+      // 逐条人工复核后显式确认模型建议
+      await saveAnnotationItems(
+        [{ ...row.annotation, status: 'confirmed', source: 'model' }],
+        '已复核确认该条模型建议',
+        true,
+      );
     };
 
     const rejectVisible = async () => {
@@ -597,6 +734,35 @@ const OptimizationDetailPage: React.FC = () => {
         },
       },
       {
+        title: '失败归因',
+        key: 'attribution',
+        width: 150,
+        render: (_: unknown, row: any) => {
+          if (!row.error && row.is_pass !== false) return <Tag>无需归因</Tag>;
+          const info = row.attribution;
+          if (!info) return <Tag color="default">未归因</Tag>;
+          const colorMap: Record<string, string> = {
+            execution_error: 'red',
+            deterministic: 'orange',
+            judge: 'purple',
+            unknown: 'default',
+          };
+          const labelMap: Record<string, string> = {
+            execution_error: '执行错误',
+            deterministic: '确定性失败',
+            judge: 'Judge 主观判败',
+            unknown: '未归因',
+          };
+          return (
+            <Tooltip title={info.detail}>
+              <Tag color={colorMap[info.category] || 'default'}>
+                {labelMap[info.category] || info.category}
+              </Tag>
+            </Tooltip>
+          );
+        },
+      },
+      {
         title: 'Thinker 建议',
         key: 'thinker',
         width: 220,
@@ -611,21 +777,41 @@ const OptimizationDetailPage: React.FC = () => {
         title: '人工标注',
         key: 'human',
         width: 220,
-        render: (_: unknown, row: any) => (
-          <Space direction="vertical" size={0}>
-            <Text>答案：{row.annotation.expected_answer || '-'}</Text>
-            <Text type="secondary">依据：{row.annotation.rationale || '-'}</Text>
-          </Space>
-        ),
+        render: (_: unknown, row: any) => {
+          const segmentCount = (row.annotation.segments || []).length;
+          return (
+            <Space direction="vertical" size={0}>
+              {row.annotation.expected_answer && <Text>答案：{row.annotation.expected_answer}</Text>}
+              {!row.annotation.expected_answer && segmentCount > 0 && (
+                <Text>整条答案：-（分段校正 {segmentCount} 处）</Text>
+              )}
+              {row.annotation.expected_answer && segmentCount > 0 && (
+                <Text type="secondary">另有分段校正 {segmentCount} 处</Text>
+              )}
+              <Text type="secondary">依据：{row.annotation.rationale || '-'}</Text>
+            </Space>
+          );
+        },
       },
       {
         title: '状态',
         key: 'status',
-        width: 100,
+        width: 120,
         render: (_: unknown, row: any) => (
-          <Tag color={annotationStatusColor[row.annotation.status] || 'default'}>
-            {row.annotation.status}
-          </Tag>
+          <Space size={2} direction="vertical">
+            {row.stale ? (
+              <Tooltip title="标注口径（指标配置/响应映射/关注字段）已变更，需重新确认后才进入优化上下文">
+                <Tag color="warning">待重新确认</Tag>
+              </Tooltip>
+            ) : (
+              <Tag color={annotationStatusColor[row.annotation.status] || 'default'}>
+                {row.annotation.status}
+              </Tag>
+            )}
+            {row.annotation.source === 'model' && row.annotation.status === 'candidate' && !row.stale && (
+              <Tag color="orange">待复核</Tag>
+            )}
+          </Space>
         ),
       },
       {
@@ -645,12 +831,22 @@ const OptimizationDetailPage: React.FC = () => {
                 ...row.annotation,
                 expected_answer: row.annotation.thinker_expected_answer,
                 rationale: row.annotation.thinker_rationale,
-                status: 'confirmed',
+                status: 'candidate',
                 source: 'model',
-              }], '已采纳该条建议')}
+              }], '已采纳该条建议（待复核）')}
             >
               采纳建议
             </Button>
+            {row.annotation.source === 'model' && row.annotation.status === 'candidate' && !row.stale && (
+              <Button
+                type="link"
+                size="small"
+                style={{ color: '#fa8c16' }}
+                onClick={() => reviewRow(row)}
+              >
+                复核确认
+              </Button>
+            )}
           </Space>
         ),
       },
@@ -661,6 +857,36 @@ const OptimizationDetailPage: React.FC = () => {
         <Text type="secondary">
           只展示本任务 dev baseline 的明细；holdout 失败明细与答案不会进入这里，也不会进入 Thinker。
         </Text>
+        {!selectedIteration && annotationReadiness && (
+          annotationReadiness.ready ? (
+            <Alert
+              type="success"
+              showIcon
+              message="先行标注模式：baseline 已完成且全部用例有执行结果，可直接标注失败用例"
+              description={`失败用例 ${annotationReadiness.failed_rows} 条（共 ${annotationReadiness.dev_row_total} 条）；已提前标注 ${annotationReadiness.pre_annotations?.total ?? 0} 条（确认 ${annotationReadiness.pre_annotations?.confirmed ?? 0} / 候选 ${annotationReadiness.pre_annotations?.candidate ?? 0} / 驳回 ${annotationReadiness.pre_annotations?.rejected ?? 0}）。确认后的标注会自动进入后续 Thinker 分析上下文。失败行已按归因分流：确定性失败可补期望值；Judge 主观判败请按主观口径标注，勿补写唯一正确答案。`}
+            />
+          ) : (
+            <Alert
+              type="warning"
+              showIcon
+              message="标注尚未就绪，暂不能提前介入"
+              description={(annotationReadiness.blockers || []).join('；')}
+            />
+          )
+        )}
+        {annotationReadiness?.evaluation_focus?.target_fields?.length > 0 && (
+          <Alert
+            type="info"
+            showIcon
+            message={`评测关注字段：${annotationReadiness.evaluation_focus.target_fields.join('、')}`}
+            description="来自 baseline 评测场景的指标配置。标注与提示词优化只需针对这些字段；其余字段（如 userType、judgmentBasic 等）的输出瑕疵不在评测口径内，可忽略。"
+          />
+        )}
+        {selectedIteration && (
+          <Text type="secondary">
+            当前为迭代 {selectedIteration.iteration_no} 标注视图：已合并先行标注与 Thinker 建议。
+          </Text>
+        )}
         <Space wrap>
           <Select
             style={{ width: 180 }}
@@ -677,8 +903,37 @@ const OptimizationDetailPage: React.FC = () => {
               { label: '已驳回', value: 'rejected' },
             ]}
           />
-          <Button icon={<CheckCircleOutlined />} onClick={adoptThinker} disabled={busy}>
-            采纳本页 Thinker 建议
+          <Select
+            style={{ width: 160 }}
+            value={annotationResultFilter}
+            onChange={(value) => {
+              setAnnotationResultFilter(value);
+              setAnnotationPage(1);
+            }}
+            options={[
+              { label: '全部结果', value: 'all' },
+              { label: '仅失败用例', value: 'failed' },
+              { label: '仅错误用例', value: 'error' },
+              { label: '仅通过用例', value: 'passed' },
+            ]}
+          />
+          <Select
+            style={{ width: 170 }}
+            value={annotationAttributionFilter}
+            onChange={(value) => {
+              setAnnotationAttributionFilter(value);
+              setAnnotationPage(1);
+            }}
+            options={[
+              { label: '全部归因', value: 'all' },
+              { label: '执行错误', value: 'execution_error' },
+              { label: '确定性失败', value: 'deterministic' },
+              { label: 'Judge 主观判败', value: 'judge' },
+              { label: '未归因', value: 'none' },
+            ]}
+          />
+          <Button icon={<ThunderboltOutlined />} onClick={adoptThinker} disabled={busy}>
+            采纳 Thinker 建议（待复核）
           </Button>
           <Button type="primary" icon={<SaveOutlined />} onClick={saveVisible} disabled={busy}>
             保存本页标注
@@ -725,6 +980,95 @@ const OptimizationDetailPage: React.FC = () => {
     );
   };
 
+  const fmtNum = (value: number | null | undefined): string => {
+    if (value === null || value === undefined) return '-';
+    return value.toLocaleString('zh-CN');
+  };
+
+  const fmtTokens = (value: number | null | undefined): string => {
+    if (value === null || value === undefined) return '-';
+    if (value >= 10000) return `${(value / 10000).toFixed(1)} 万`;
+    return fmtNum(value);
+  };
+
+  const renderCostPanel = () => {
+    const est = costEstimate;
+    if (!est) {
+      return (
+        <Card size="small" title="预计消耗" loading={costLoading}>
+          <Text type="secondary">暂无可用预估数据。</Text>
+        </Card>
+      );
+    }
+    const sourceLabel: Record<string, string> = {
+      reported_usage: '接口实际 usage',
+      estimated_from_chars: '按字符粗估',
+      unavailable: '暂无样本',
+    };
+    return (
+      <Card
+        size="small"
+        title="预计消耗（执行前预估 · 最坏上界）"
+        loading={costLoading}
+        extra={
+          <Space size={4}>
+            <Tag color={est.measurement.token_source === 'reported_usage' ? 'success' : 'warning'}>
+              {sourceLabel[est.measurement.token_source] || est.measurement.token_source}
+            </Tag>
+            <Button size="small" type="link" onClick={loadCostEstimate}>刷新</Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size="small" style={{ width: '100%' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 24 }}>
+            <Statistic title="剩余轮次" value={est.limits.iterations_remaining} suffix={`/ ${est.limits.max_iterations}`} />
+            <Statistic title="每轮接口调用" value={est.per_iteration.endpoint_calls_nominal} suffix="次" />
+            <Statistic title="最坏总调用" value={est.worst_case.endpoint_calls} suffix="次" />
+            <Statistic title="最坏总 token" value={fmtTokens(est.worst_case.total_tokens)} />
+            <Statistic title="预计耗时" value={est.worst_case.estimated_minutes ?? '-'} suffix="分钟" />
+          </div>
+          <Divider style={{ margin: '8px 0' }} />
+          <Descriptions bordered size="small" column={2}>
+            <Descriptions.Item label="dev 样本数">{fmtNum(est.scope.dev_rows)} 条</Descriptions.Item>
+            <Descriptions.Item label="validation 样本数">{fmtNum(est.scope.validation_rows)} 条</Descriptions.Item>
+            <Descriptions.Item label="holdout 样本数">{fmtNum(est.scope.holdout_rows)} 条</Descriptions.Item>
+            <Descriptions.Item label="baseline 失败样本">
+              {fmtNum(est.scope.baseline_failed_rows)} 条
+              {est.scope.baseline_failed_rows !== null && (
+                <Text type="secondary">（Thinker 只读 {est.scope.thinker_rows_actually_read} 条）</Text>
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="Judge 调用">
+              {est.scope.judge_llm_metrics.length
+                ? `${fmtNum(est.worst_case.judge_calls)} 次（${est.scope.judge_llm_metrics.join('、')}）`
+                : '0（确定性指标）'}
+            </Descriptions.Item>
+            <Descriptions.Item label="单次调用均值">
+              {est.measurement.avg_latency_ms ? `${fmtNum(est.measurement.avg_latency_ms)} ms · ` : ''}
+              {fmtTokens(est.measurement.avg_total_tokens)} token
+            </Descriptions.Item>
+            <Descriptions.Item label="Thinker 预算">
+              {fmtNum(est.limits.thinker_token_used)} / {fmtNum(est.limits.thinker_token_budget)} token
+            </Descriptions.Item>
+            <Descriptions.Item label="已发生">
+              {est.actual.iterations} 轮 · {fmtNum(est.actual.endpoint_calls)} 次调用 · {fmtTokens(est.actual.thinker_tokens)} token
+            </Descriptions.Item>
+          </Descriptions>
+          <Alert
+            type="info"
+            showIcon
+            message="口径说明"
+            description={
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                {est.caveats.map((item, index) => <li key={index}>{item}</li>)}
+              </ul>
+            }
+          />
+        </Space>
+      </Card>
+    );
+  };
+
   const tabItems = [
     {
       key: 'overview',
@@ -766,6 +1110,7 @@ const OptimizationDetailPage: React.FC = () => {
               {campaign.publish_history?.length || 0} 条
             </Descriptions.Item>
           </Descriptions>
+          {renderCostPanel()}
           <Space wrap>
             <Button
               type="primary"
@@ -777,6 +1122,18 @@ const OptimizationDetailPage: React.FC = () => {
               执行 Thinker 迭代
             </Button>
             <Button
+              loading={busy}
+              onClick={() =>
+                runAction(
+                  () => api.iterateOptimizationCampaign(campaignId, { use_thinker: true, run_eval: false }),
+                  '补丁已生成，未启动评测',
+                )
+              }
+              disabled={campaign.status === 'PUBLISHED' || pendingPublish}
+            >
+              仅生成补丁（不评测）
+            </Button>
+            <Button
               onClick={() => setPatchModalOpen(true)}
               disabled={campaign.status === 'PUBLISHED' || pendingPublish}
             >
@@ -784,6 +1141,9 @@ const OptimizationDetailPage: React.FC = () => {
             </Button>
             <Button icon={<RollbackOutlined />} onClick={() => setRollbackModalOpen(true)}>
               回滚版本
+            </Button>
+            <Button icon={<EditOutlined />} onClick={openEditModal}>
+              编辑任务
             </Button>
             <Button
               icon={<PlayCircleOutlined />}
@@ -960,6 +1320,9 @@ const OptimizationDetailPage: React.FC = () => {
           <Form.Item name="note" label="变更说明">
             <Input />
           </Form.Item>
+          <Form.Item name="run_eval" initialValue={true} valuePropName="checked">
+            <Checkbox>提交后立即启动候选评测（不勾选则仅登记补丁，确认后再启动评测）</Checkbox>
+          </Form.Item>
           <Form.Item
             name="prompt_patch_json"
             label="Prompt Patch（JSON）"
@@ -991,6 +1354,15 @@ const OptimizationDetailPage: React.FC = () => {
         width={720}
         destroyOnClose
       >
+        {annotationModalRow?.attribution?.category === 'judge' && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="Judge 主观判败行"
+            description="该行由 Judge 主观判败：请以期望表现说明描述应有的输出（要点/语气/完整度），不要填写唯一正确答案；判断依据必填。"
+          />
+        )}
         <Form form={annotationForm} layout="vertical" preserve={false}>
           <Form.Item label="输入">
             <div style={{ whiteSpace: 'pre-wrap', maxHeight: 120, overflow: 'auto', background: '#fafafa', padding: 8 }}>
@@ -1002,8 +1374,96 @@ const OptimizationDetailPage: React.FC = () => {
               {annotationModalRow?.response_text || '-'}
             </div>
           </Form.Item>
-          <Form.Item name="expected_answer" label="正确答案" rules={[{ required: true, message: '请填写正确答案' }]}>
-            <TextArea rows={4} placeholder="这题正确答案应该是什么" />
+          <Form.Item
+            noStyle
+            shouldUpdate={(prev, cur) => (prev.segments || []).length !== (cur.segments || []).length}
+          >
+            {({ getFieldValue }) => {
+              const segmentCount = (getFieldValue('segments') || []).length;
+              const isJudge = annotationModalRow?.attribution?.category === 'judge';
+              return (
+                <Form.Item
+                  name="expected_answer"
+                  label={isJudge ? '期望表现说明（可选）' : '整条正确答案'}
+                  rules={[
+                    {
+                      validator: (_rule, value) => {
+                        if (isJudge) return Promise.resolve();
+                        return (value && value.trim()) || segmentCount > 0
+                          ? Promise.resolve()
+                          : Promise.reject(
+                              new Error('请填写整条正确答案，或添加至少一个分段校正点'),
+                            );
+                      },
+                    },
+                  ]}
+                  extra={
+                    isJudge
+                      ? '主观判败行：此处填期望表现描述（应包含哪些要点、语气如何），而非唯一正确答案；判断依据必填。'
+                      : '输出整体重写时填完整答案；只需校正部分事项时可留空，改用下方分段校正。'
+                  }
+                >
+                  <TextArea
+                    rows={4}
+                    placeholder={isJudge ? '期望输出应表现成什么样（要点/语气/完整度）' : '这题完整正确答案应该是什么'}
+                  />
+                </Form.Item>
+              );
+            }}
+          </Form.Item>
+          <Form.Item label="分段校正（针对输出中部分事项）" style={{ marginBottom: 0 }}>
+            <Form.List name="segments">
+              {(fields, { add, remove }) => (
+                <div style={{ marginBottom: 8 }}>
+                  {fields.map((field) => (
+                    <Space
+                      key={field.key}
+                      direction="vertical"
+                      size={4}
+                      style={{
+                        display: 'flex',
+                        background: '#fafafa',
+                        padding: 8,
+                        borderRadius: 4,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <Space.Compact style={{ width: '100%' }}>
+                        <Form.Item
+                          name={[field.name, 'target']}
+                          noStyle
+                          rules={[{ required: true, message: '请指明针对输出的哪个部分' }]}
+                        >
+                          <AutoComplete
+                            options={(annotationReadiness?.evaluation_focus?.target_fields || []).map(
+                              (name: string) => ({ value: name }),
+                            )}
+                            placeholder="针对输出的哪个部分，可选评测关注字段"
+                            filterOption={(input, option) =>
+                              String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())
+                            }
+                          />
+                        </Form.Item>
+                        <Button onClick={() => remove(field.name)}>删除</Button>
+                      </Space.Compact>
+                      <Form.Item
+                        name={[field.name, 'expected_answer']}
+                        noStyle
+                        rules={[{ required: true, message: '请填写该部分的正确答案' }]}
+                      >
+                        <TextArea rows={2} placeholder="该部分的正确答案" />
+                      </Form.Item>
+                      <Form.Item name={[field.name, 'rationale']} noStyle>
+                        <Input placeholder="校正理由（可选），如：提示词缺少xxx约束" />
+                      </Form.Item>
+                    </Space>
+                  ))}
+                  <Button type="dashed" block onClick={() => add({ target: '', expected_answer: '', rationale: '' })}>
+                    + 添加校正点
+                  </Button>
+                </div>
+              )}
+            </Form.List>
           </Form.Item>
           <Form.Item name="rationale" label="判断依据" rules={[{ required: true, message: '请填写判断依据' }]}>
             <TextArea rows={4} placeholder="为什么这个答案是正确的" />
@@ -1055,6 +1515,84 @@ const OptimizationDetailPage: React.FC = () => {
               </Option>
             ))}
         </Select>
+      </Modal>
+      <Modal
+        title="编辑优化任务"
+        open={editModalOpen}
+        onCancel={() => setEditModalOpen(false)}
+        onOk={handleEditSave}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={editSubmitting}
+        width={640}
+        destroyOnClose
+      >
+        <Alert
+          type="info"
+          showIcon
+          message="被测接口与 baseline 属于口径冻结项，创建后不可修改，保证候选评测与 baseline 同口径。"
+          style={{ marginBottom: 16 }}
+        />
+        <Form form={editForm} layout="vertical" preserve={false}>
+          <Form.Item
+            name="name"
+            label="任务名称"
+            rules={[{ required: true, message: '请输入任务名称' }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="description" label="描述">
+            <Input.TextArea rows={2} />
+          </Form.Item>
+          <Form.Item name="thinker_llm_config_id" label="Thinker LLM 配置">
+            <Select allowClear placeholder="选择外部 OpenAI 兼容模型">
+              {llmConfigs.map((item) => (
+                <Option key={item.id} value={item.id}>
+                  {item.name} · {item.model_name}
+                </Option>
+              ))}
+            </Select>
+          </Form.Item>
+          <Form.Item name="thinker_endpoint_id" label="Thinker Endpoint（覆盖 LLM 配置）">
+            <Select allowClear placeholder="非 OpenAI 协议的外部 Agent 服务">
+              {endpoints.map((item) => (
+                <Option key={item.id} value={item.id}>
+                  {item.name}
+                </Option>
+              ))}
+            </Select>
+          </Form.Item>
+          <Form.Item name="gate_policy_id" label="门禁策略">
+            <Select allowClear placeholder="留空使用默认策略">
+              {policies.map((item) => (
+                <Option key={item.id} value={item.id}>
+                  {item.name}
+                </Option>
+              ))}
+            </Select>
+          </Form.Item>
+          <Form.Item
+            name="max_iterations"
+            label="最大迭代次数"
+            rules={[
+              {
+                validator: (_rule, value) =>
+                  value === undefined || value === null || value >= campaign.current_iteration
+                    ? Promise.resolve()
+                    : Promise.reject(new Error(`不能小于已完成轮次 ${campaign.current_iteration}`)),
+              },
+            ]}
+          >
+            <InputNumber min={1} max={20} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item
+            name="thinker_token_budget"
+            label="Thinker token 预算"
+            extra="预算耗尽会自动停机。"
+          >
+            <InputNumber min={1000} max={5000000} step={10000} style={{ width: '100%' }} />
+          </Form.Item>
+        </Form>
       </Modal>
     </div>
   );

@@ -982,6 +982,7 @@ async def run_evaluation(task_id: int, session_factory) -> None:
                         "raw_response": response_payload.get("raw_response"),
                         "extracted_fields": extracted_fields,
                         "mapping_errors": mapping_errors,
+                        "usage": response_payload.get("usage"),
                     }
                     row_data = {
                         **base_row_data,
